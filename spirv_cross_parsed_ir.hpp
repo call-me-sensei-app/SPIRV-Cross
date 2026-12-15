@@ -32,6 +32,124 @@ namespace SPIRV_CROSS_NAMESPACE
 {
 using namespace SPIRV_CROSS_SPV_HEADER_NAMESPACE;
 
+// The meta data of all IDs which have any.
+// IDs are looked up far more often than they are added, so the map comes with an index.
+class MetaMap
+{
+public:
+	using Map = std::unordered_map<ID, Meta>;
+
+	MetaMap() = default;
+
+	MetaMap(const MetaMap &other)
+	    : map(other.map)
+	{
+		rebuild_index();
+	}
+
+	MetaMap &operator=(const MetaMap &other)
+	{
+		if (this != &other)
+		{
+			map = other.map;
+			rebuild_index();
+		}
+		return *this;
+	}
+
+	MetaMap(MetaMap &&other) SPIRV_CROSS_NOEXCEPT
+	{
+		*this = std::move(other);
+	}
+
+	MetaMap &operator=(MetaMap &&other) SPIRV_CROSS_NOEXCEPT
+	{
+		if (this != &other)
+		{
+			map = std::move(other.map);
+			index = std::move(other.index);
+			other.map.clear();
+			other.index.clear();
+		}
+		return *this;
+	}
+
+	// Returns the meta data of an ID, adding it if there is none.
+	Meta &operator[](ID id)
+	{
+		uint32_t i = id;
+		if (i < index.size() && index[i])
+			return *index[i];
+
+		Meta &m = map[id];
+		if (i >= index.size())
+			index.resize(std::max<size_t>(size_t(i) + 1, index.size() * 2));
+		index[i] = &m;
+		return m;
+	}
+
+	// Returns the meta data of an ID, or null if there is none.
+	Meta *find(ID id)
+	{
+		uint32_t i = id;
+		return i < index.size() ? index[i] : nullptr;
+	}
+
+	const Meta *find(ID id) const
+	{
+		uint32_t i = id;
+		return i < index.size() ? index[i] : nullptr;
+	}
+
+	Map::iterator begin()
+	{
+		return map.begin();
+	}
+
+	Map::iterator end()
+	{
+		return map.end();
+	}
+
+	Map::const_iterator begin() const
+	{
+		return map.begin();
+	}
+
+	Map::const_iterator end() const
+	{
+		return map.end();
+	}
+
+	size_t size() const
+	{
+		return map.size();
+	}
+
+	bool empty() const
+	{
+		return map.empty();
+	}
+
+private:
+	void rebuild_index()
+	{
+		index.clear();
+		for (auto &entry : map)
+		{
+			uint32_t i = entry.first;
+			if (i >= index.size())
+				index.resize(size_t(i) + 1);
+			index[i] = &entry.second;
+		}
+	}
+
+	Map map;
+
+	// Indexed by ID. The entries point into the map, whose elements never move.
+	SmallVector<Meta *> index;
+};
+
 // This data structure holds all information needed to perform cross-compilation and reflection.
 // It is the output of the Parser, but any implementation could create this structure.
 // It is intentionally very "open" and struct-like with some helper functions to deal with decorations.
@@ -65,7 +183,7 @@ public:
 	SmallVector<Variant> ids;
 
 	// Various meta data for IDs, decorations, names, etc.
-	std::unordered_map<ID, Meta> meta;
+	MetaMap meta;
 
 	// Holds all IDs which have a certain type.
 	// This is needed so we can iterate through a specific kind of resource quickly,

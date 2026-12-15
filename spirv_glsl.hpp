@@ -1121,6 +1121,9 @@ protected:
 
 	char current_locale_radix_character = '.';
 
+	// Results of the default format_float(), keyed by the bits of the value.
+	mutable std::unordered_map<uint32_t, std::string> formatted_floats;
+
 	void fixup_type_alias();
 	void reorder_type_alias();
 	void fixup_anonymous_struct_names();

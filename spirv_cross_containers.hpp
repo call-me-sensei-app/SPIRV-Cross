@@ -31,6 +31,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stack>
 #include <stddef.h>
 #include <stdint.h>
@@ -50,6 +51,19 @@
 
 namespace SPIRV_CROSS_NAMESPACE
 {
+// The containers below take their memory from the global allocation functions rather than malloc,
+// so that a program which replaces those functions covers the containers as well.
+// A failed allocation returns null.
+inline void *allocate_memory(size_t size) SPIRV_CROSS_NOEXCEPT
+{
+	return ::operator new(size, std::nothrow);
+}
+
+inline void free_memory(void *ptr) SPIRV_CROSS_NOEXCEPT
+{
+	::operator delete(ptr);
+}
+
 #ifndef SPIRV_CROSS_FORCE_STL_TYPES
 // std::aligned_storage does not support size == 0, so roll our own.
 template <typename T, size_t N>
@@ -243,7 +257,7 @@ public:
 		{
 			// Pilfer allocated pointer.
 			if (this->ptr != stack_storage.data())
-				free(this->ptr);
+				free_memory(this->ptr);
 			this->ptr = other.ptr;
 			this->buffer_size = other.buffer_size;
 			buffer_capacity = other.buffer_capacity;
@@ -293,7 +307,7 @@ public:
 	{
 		clear();
 		if (this->ptr != stack_storage.data())
-			free(this->ptr);
+			free_memory(this->ptr);
 	}
 
 	void clear() SPIRV_CROSS_NOEXCEPT
@@ -357,7 +371,7 @@ public:
 				target_capacity <<= 1u;
 
 			T *new_buffer =
-			    target_capacity > N ? static_cast<T *>(malloc(target_capacity * sizeof(T))) : stack_storage.data();
+			    target_capacity > N ? static_cast<T *>(allocate_memory(target_capacity * sizeof(T))) : stack_storage.data();
 
 			// If we actually fail this malloc, we are hosed anyways, there is no reason to attempt recovery.
 			if (!new_buffer)
@@ -375,7 +389,7 @@ public:
 			}
 
 			if (this->ptr != stack_storage.data())
-				free(this->ptr);
+				free_memory(this->ptr);
 			this->ptr = new_buffer;
 			buffer_capacity = target_capacity;
 		}
@@ -406,7 +420,7 @@ public:
 
 				// Need to allocate new buffer. Move everything to a new buffer.
 				T *new_buffer =
-				    target_capacity > N ? static_cast<T *>(malloc(target_capacity * sizeof(T))) : stack_storage.data();
+				    target_capacity > N ? static_cast<T *>(allocate_memory(target_capacity * sizeof(T))) : stack_storage.data();
 
 				// If we actually fail this malloc, we are hosed anyways, there is no reason to attempt recovery.
 				if (!new_buffer)
@@ -445,7 +459,7 @@ public:
 				}
 
 				if (this->ptr != stack_storage.data())
-					free(this->ptr);
+					free_memory(this->ptr);
 				this->ptr = new_buffer;
 				buffer_capacity = target_capacity;
 			}
@@ -572,7 +586,7 @@ public:
 		if (vacants.empty())
 		{
 			unsigned num_objects = start_object_count << memory.size();
-			T *ptr = static_cast<T *>(malloc(num_objects * sizeof(T)));
+			T *ptr = static_cast<T *>(allocate_memory(num_objects * sizeof(T)));
 			if (!ptr)
 				return nullptr;
 
@@ -613,7 +627,7 @@ protected:
 	{
 		void operator()(T *ptr)
 		{
-			::free(ptr);
+			free_memory(ptr);
 		}
 	};
 
@@ -699,9 +713,9 @@ public:
 	{
 		for (auto &saved : saved_buffers)
 			if (saved.buffer != stack_buffer)
-				free(saved.buffer);
+				free_memory(saved.buffer);
 		if (current_buffer.buffer != stack_buffer)
-			free(current_buffer.buffer);
+			free_memory(current_buffer.buffer);
 
 		saved_buffers.clear();
 		current_buffer.buffer = stack_buffer;
@@ -735,7 +749,7 @@ private:
 
 			saved_buffers.push_back(current_buffer);
 			size_t target_size = len > BlockSize ? len : BlockSize;
-			current_buffer.buffer = static_cast<char *>(malloc(target_size));
+			current_buffer.buffer = static_cast<char *>(allocate_memory(target_size));
 			if (!current_buffer.buffer)
 				SPIRV_CROSS_THROW("Out of memory.");
 

@@ -6047,10 +6047,21 @@ string CompilerGLSL::to_expression(uint32_t id, bool register_expression_read)
 		//
 		// However, we can propagate up a list of depended expressions when we used %2, so we can check if %2 is invalid when reading %3 after the store,
 		// and see that we should not forward reads of the original variable.
-		auto &expr = get<SPIRExpression>(id);
-		for (uint32_t dep : expr.expression_dependencies)
-			if (invalid_expressions.find(dep) != end(invalid_expressions))
-				handle_invalid_expression(dep);
+		//
+		// Handling an invalid dependency again changes nothing unless an expression was invalidated in the meantime.
+		// Both sets involved only grow during a pass, so their sizes tell whether that happened.
+		if (!invalid_expressions.empty())
+		{
+			auto &expr = get<SPIRExpression>(id);
+			auto stamp = uint32_t(invalid_expressions.size() + composite_insert_overwritten.size());
+			if (expr.invalidation_check_stamp != stamp)
+			{
+				for (uint32_t dep : expr.expression_dependencies)
+					if (invalid_expressions.find(dep) != end(invalid_expressions))
+						handle_invalid_expression(dep);
+				expr.invalidation_check_stamp = stamp;
+			}
+		}
 	}
 
 	if (register_expression_read)
@@ -21411,7 +21422,17 @@ std::string CompilerGLSL::format_float(float value) const
 		return float_formatter->format_float(value);
 
 	// default behavior
-	return convert_to_string(value, current_locale_radix_character);
+	// Printing the exact decimal expansion is slow, and a constant is formatted again
+	// for every use in every pass, so remember the result.
+	uint32_t bits;
+	memcpy(&bits, &value, sizeof(bits));
+	auto itr = formatted_floats.find(bits);
+	if (itr != end(formatted_floats))
+		return itr->second;
+
+	auto str = convert_to_string(value, current_locale_radix_character);
+	formatted_floats[bits] = str;
+	return str;
 }
 
 std::string CompilerGLSL::format_double(double value) const

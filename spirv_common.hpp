@@ -823,7 +823,12 @@ struct SPIRExpression : IVariant
 	SmallVector<ID> buffer_pointer_dependees;
 
 	// A list of expressions which this expression depends on.
+	// Sorted, without duplicates.
 	SmallVector<ID> expression_dependencies;
+
+	// Identifies the set of invalidated expressions which expression_dependencies were last checked against,
+	// or 0 if they have not been checked since they last changed.
+	uint32_t invalidation_check_stamp = 0;
 
 	// Similar as expression dependencies, but does not stop the tracking for force-temporary variables.
 	// We need to know the full chain from store back to any SSA variable.

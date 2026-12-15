@@ -1044,20 +1044,12 @@ void ParsedIR::add_typed_id(Types type, ID id)
 
 const Meta *ParsedIR::find_meta(ID id) const
 {
-	auto itr = meta.find(id);
-	if (itr != end(meta))
-		return &itr->second;
-	else
-		return nullptr;
+	return meta.find(id);
 }
 
 Meta *ParsedIR::find_meta(ID id)
 {
-	auto itr = meta.find(id);
-	if (itr != end(meta))
-		return &itr->second;
-	else
-		return nullptr;
+	return meta.find(id);
 }
 
 ParsedIR::LoopLock ParsedIR::create_loop_hard_lock() const

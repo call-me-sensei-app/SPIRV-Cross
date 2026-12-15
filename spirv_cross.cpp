@@ -2732,12 +2732,49 @@ void Compiler::inherit_expression_dependencies(uint32_t dst, uint32_t source_exp
 	auto &s_deps = s->expression_dependencies;
 
 	// If we depend on a expression, we also depend on all sub-dependencies from source.
-	e_deps.push_back(source_expression);
-	e_deps.insert(end(e_deps), begin(s_deps), end(s_deps));
+	// Dependency lists are kept sorted and free of duplicates, so this is a three-way merge.
+	const size_t e_count = e_deps.size();
+	const size_t s_count = s_deps.size();
+	uint32_t stack_merged[64];
+	SmallVector<uint32_t> heap_merged;
+	uint32_t *merged = stack_merged;
+	if (e_count + s_count + 1 > sizeof(stack_merged) / sizeof(stack_merged[0]))
+	{
+		heap_merged.resize(e_count + s_count + 1);
+		merged = heap_merged.data();
+	}
 
-	// Eliminate duplicated dependencies.
-	sort(begin(e_deps), end(e_deps));
-	e_deps.erase(unique(begin(e_deps), end(e_deps)), end(e_deps));
+	const uint32_t no_id = ~0u;
+	const ID *e_ptr = e_deps.data();
+	const ID *s_ptr = s_deps.data();
+	size_t e_index = 0;
+	size_t s_index = 0;
+	uint32_t source_id = source_expression;
+	size_t count = 0;
+	for (;;)
+	{
+		uint32_t e_id = e_index < e_count ? uint32_t(e_ptr[e_index]) : no_id;
+		uint32_t s_id = s_index < s_count ? uint32_t(s_ptr[s_index]) : no_id;
+		uint32_t next = min(min(e_id, s_id), source_id);
+		if (next == no_id)
+			break;
+		merged[count++] = next;
+		if (e_id == next)
+			e_index++;
+		if (s_id == next)
+			s_index++;
+		if (source_id == next)
+			source_id = no_id;
+	}
+
+	// The merge contains everything which was there before, so equal sizes mean nothing was added.
+	if (count != e_count)
+	{
+		e_deps.resize(count);
+		for (size_t i = 0; i < count; i++)
+			e_deps[i] = merged[i];
+		e.invalidation_check_stamp = 0;
+	}
 }
 
 SmallVector<EntryPoint> Compiler::get_entry_points_and_stages() const

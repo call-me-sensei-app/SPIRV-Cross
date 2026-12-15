@@ -1668,6 +1668,11 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		print_capabilities_and_extensions(*compiler);
 	}
 
+	// A single compile is the last thing the process does, so taking the compiler apart
+	// would only delay the exit. When iterating, every compiler but the last has to go.
+	if (args.iterations == 1)
+		(void)compiler.release();
+
 	return ret;
 }
 
