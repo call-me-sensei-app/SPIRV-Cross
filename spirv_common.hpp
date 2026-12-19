@@ -62,6 +62,120 @@ namespace SPIRV_CROSS_NAMESPACE
 {
 namespace inner
 {
+inline size_t join_size_one(char)
+{
+	return 1;
+}
+
+inline size_t join_size_one(const std::string &s)
+{
+	return s.size();
+}
+
+inline size_t join_size_one(const char *s)
+{
+	return strlen(s);
+}
+
+inline size_t join_size_one(uint32_t)
+{
+	return 10;
+}
+
+template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+inline size_t join_size_one(T)
+{
+	return 20;
+}
+
+template <typename T, typename std::enable_if<!std::is_integral<T>::value, int>::type = 0>
+inline size_t join_size_one(const T &)
+{
+	return 20;
+}
+
+inline size_t join_total_size()
+{
+	return 0;
+}
+
+template <typename T, typename... Ts>
+inline size_t join_total_size(const T &t, const Ts &... ts)
+{
+	return join_size_one(t) + join_total_size(ts...);
+}
+
+inline void join_append_one(std::string &out, char c)
+{
+	out.push_back(c);
+}
+
+inline void join_append_one(std::string &out, const std::string &s)
+{
+	out.append(s.data(), s.size());
+}
+
+inline void join_append_one(std::string &out, const char *s)
+{
+	out.append(s, strlen(s));
+}
+
+inline void join_append_one(std::string &out, uint32_t u)
+{
+	char buf[16];
+	char *p = buf + sizeof(buf);
+	do
+	{
+		*--p = char('0' + (u % 10));
+		u /= 10;
+	} while (u != 0);
+	out.append(p, size_t((buf + sizeof(buf)) - p));
+}
+
+template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+inline void join_append_one(std::string &out, T t)
+{
+	char buf[32];
+	char *p = buf + sizeof(buf);
+	bool neg = false;
+	using U = typename std::make_unsigned<T>::type;
+	U u;
+	if (std::is_signed<T>::value && t < 0)
+	{
+		neg = true;
+		u = U(0) - U(t);
+	}
+	else
+	{
+		u = U(t);
+	}
+	do
+	{
+		*--p = char('0' + (u % 10));
+		u /= 10;
+	} while (u != 0);
+	if (neg)
+		*--p = '-';
+	out.append(p, size_t((buf + sizeof(buf)) - p));
+}
+
+template <typename T, typename std::enable_if<!std::is_integral<T>::value, int>::type = 0>
+inline void join_append_one(std::string &out, const T &t)
+{
+	out += std::to_string(t);
+}
+
+inline void join_append_all(std::string &)
+{
+}
+
+template <typename T, typename... Ts>
+inline void join_append_all(std::string &out, const T &t, const Ts &... ts)
+{
+	join_append_one(out, t);
+	join_append_all(out, ts...);
+}
+
 template <typename T>
 void join_helper(StringStream<> &stream, T &&t)
 {
@@ -160,12 +274,21 @@ public:
 	template <typename Op>
 	void for_each_bit(const Op &op) const
 	{
-		// TODO: Add ctz-based iteration.
+#if defined(__clang__) || defined(__GNUC__)
+		uint64_t mask = lower;
+		while (mask)
+		{
+			uint32_t bit = uint32_t(__builtin_ctzll(mask));
+			op(bit);
+			mask &= mask - 1;
+		}
+#else
 		for (uint32_t i = 0; i < 64; i++)
 		{
 			if (lower & (1ull << i))
 				op(i);
 		}
+#endif
 
 		if (higher.empty())
 			return;
@@ -197,23 +320,31 @@ private:
 
 // Helper template to avoid lots of nasty string temporary munging.
 template <typename... Ts>
-std::string join(Ts &&... ts)
+std::string join(const Ts &... ts)
 {
-	StringStream<> stream;
-	inner::join_helper(stream, std::forward<Ts>(ts)...);
-	return stream.str();
+	std::string res;
+	res.reserve(inner::join_total_size(ts...));
+	inner::join_append_all(res, ts...);
+	return res;
 }
 
 inline std::string merge(const SmallVector<std::string> &list, const char *between = ", ")
 {
-	StringStream<> stream;
-	for (auto &elem : list)
+	if (list.empty())
+		return std::string();
+	size_t between_len = strlen(between);
+	size_t total = between_len * (list.size() - 1);
+	for (const auto &elem : list)
+		total += elem.size();
+	std::string res;
+	res.reserve(total);
+	for (size_t i = 0, n = list.size(); i < n; i++)
 	{
-		stream << elem;
-		if (&elem != &list.back())
-			stream << between;
+		res.append(list[i].data(), list[i].size());
+		if (i + 1 < n)
+			res.append(between, between_len);
 	}
-	return stream.str();
+	return res;
 }
 
 // Make sure we don't accidentally call this with float or doubles with SFINAE.
@@ -823,12 +954,7 @@ struct SPIRExpression : IVariant
 	SmallVector<ID> buffer_pointer_dependees;
 
 	// A list of expressions which this expression depends on.
-	// Sorted, without duplicates.
 	SmallVector<ID> expression_dependencies;
-
-	// Identifies the set of invalidated expressions which expression_dependencies were last checked against,
-	// or 0 if they have not been checked since they last changed.
-	uint32_t invalidation_check_stamp = 0;
 
 	// Similar as expression dependencies, but does not stop the tracking for force-temporary variables.
 	// We need to know the full chain from store back to any SSA variable.
@@ -840,6 +966,10 @@ struct SPIRExpression : IVariant
 
 	// The expression was emitted at a certain scope. Lets us track when an expression read means multiple reads.
 	uint32_t emitted_loop_level = 0;
+
+	// Cached needs_enclose_expression() state (-1 unknown, 0 false, 1 true) validated by string length.
+	mutable int8_t cached_needs_enclose = -1;
+	mutable size_t cached_enclose_len = 0;
 
 	SPIRV_CROSS_DECLARE_CLONE(SPIRExpression)
 };

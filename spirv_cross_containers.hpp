@@ -26,12 +26,12 @@
 
 #include "spirv_cross_error_handling.hpp"
 #include <algorithm>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <new>
 #include <stack>
 #include <stddef.h>
 #include <stdint.h>
@@ -51,19 +51,6 @@
 
 namespace SPIRV_CROSS_NAMESPACE
 {
-// The containers below take their memory from the global allocation functions rather than malloc,
-// so that a program which replaces those functions covers the containers as well.
-// A failed allocation returns null.
-inline void *allocate_memory(size_t size) SPIRV_CROSS_NOEXCEPT
-{
-	return ::operator new(size, std::nothrow);
-}
-
-inline void free_memory(void *ptr) SPIRV_CROSS_NOEXCEPT
-{
-	::operator delete(ptr);
-}
-
 #ifndef SPIRV_CROSS_FORCE_STL_TYPES
 // std::aligned_storage does not support size == 0, so roll our own.
 template <typename T, size_t N>
@@ -257,7 +244,7 @@ public:
 		{
 			// Pilfer allocated pointer.
 			if (this->ptr != stack_storage.data())
-				free_memory(this->ptr);
+				free(this->ptr);
 			this->ptr = other.ptr;
 			this->buffer_size = other.buffer_size;
 			buffer_capacity = other.buffer_capacity;
@@ -307,7 +294,7 @@ public:
 	{
 		clear();
 		if (this->ptr != stack_storage.data())
-			free_memory(this->ptr);
+			free(this->ptr);
 	}
 
 	void clear() SPIRV_CROSS_NOEXCEPT
@@ -371,7 +358,7 @@ public:
 				target_capacity <<= 1u;
 
 			T *new_buffer =
-			    target_capacity > N ? static_cast<T *>(allocate_memory(target_capacity * sizeof(T))) : stack_storage.data();
+			    target_capacity > N ? static_cast<T *>(malloc(target_capacity * sizeof(T))) : stack_storage.data();
 
 			// If we actually fail this malloc, we are hosed anyways, there is no reason to attempt recovery.
 			if (!new_buffer)
@@ -389,7 +376,7 @@ public:
 			}
 
 			if (this->ptr != stack_storage.data())
-				free_memory(this->ptr);
+				free(this->ptr);
 			this->ptr = new_buffer;
 			buffer_capacity = target_capacity;
 		}
@@ -420,7 +407,7 @@ public:
 
 				// Need to allocate new buffer. Move everything to a new buffer.
 				T *new_buffer =
-				    target_capacity > N ? static_cast<T *>(allocate_memory(target_capacity * sizeof(T))) : stack_storage.data();
+				    target_capacity > N ? static_cast<T *>(malloc(target_capacity * sizeof(T))) : stack_storage.data();
 
 				// If we actually fail this malloc, we are hosed anyways, there is no reason to attempt recovery.
 				if (!new_buffer)
@@ -459,7 +446,7 @@ public:
 				}
 
 				if (this->ptr != stack_storage.data())
-					free_memory(this->ptr);
+					free(this->ptr);
 				this->ptr = new_buffer;
 				buffer_capacity = target_capacity;
 			}
@@ -586,7 +573,7 @@ public:
 		if (vacants.empty())
 		{
 			unsigned num_objects = start_object_count << memory.size();
-			T *ptr = static_cast<T *>(allocate_memory(num_objects * sizeof(T)));
+			T *ptr = static_cast<T *>(malloc(num_objects * sizeof(T)));
 			if (!ptr)
 				return nullptr;
 
@@ -627,7 +614,7 @@ protected:
 	{
 		void operator()(T *ptr)
 		{
-			free_memory(ptr);
+			::free(ptr);
 		}
 	};
 
@@ -653,7 +640,35 @@ public:
 	StringStream(const StringStream &) = delete;
 	void operator=(const StringStream &) = delete;
 
-	template <typename T, typename std::enable_if<!std::is_floating_point<T>::value, int>::type = 0>
+	template <typename T, typename std::enable_if<!std::is_floating_point<T>::value && std::is_integral<T>::value, int>::type = 0>
+	StringStream &operator<<(T t)
+	{
+		char buf[32];
+		char *p = buf + sizeof(buf);
+		bool neg = false;
+		using U = typename std::make_unsigned<T>::type;
+		U u;
+		if (std::is_signed<T>::value && t < 0)
+		{
+			neg = true;
+			u = U(0) - U(t);
+		}
+		else
+		{
+			u = U(t);
+		}
+		do
+		{
+			*--p = char('0' + (u % 10));
+			u /= 10;
+		} while (u != 0);
+		if (neg)
+			*--p = '-';
+		append(p, size_t((buf + sizeof(buf)) - p));
+		return *this;
+	}
+
+	template <typename T, typename std::enable_if<!std::is_floating_point<T>::value && !std::is_integral<T>::value, int>::type = 0>
 	StringStream &operator<<(const T &t)
 	{
 		auto s = std::to_string(t);
@@ -664,8 +679,14 @@ public:
 	// Only overload this to make float/double conversions ambiguous.
 	StringStream &operator<<(uint32_t v)
 	{
-		auto s = std::to_string(v);
-		append(s.data(), s.size());
+		char buf[16];
+		char *p = buf + sizeof(buf);
+		do
+		{
+			*--p = char('0' + (v % 10));
+			v /= 10;
+		} while (v != 0);
+		append(p, size_t((buf + sizeof(buf)) - p));
 		return *this;
 	}
 
@@ -713,9 +734,9 @@ public:
 	{
 		for (auto &saved : saved_buffers)
 			if (saved.buffer != stack_buffer)
-				free_memory(saved.buffer);
+				free(saved.buffer);
 		if (current_buffer.buffer != stack_buffer)
-			free_memory(current_buffer.buffer);
+			free(current_buffer.buffer);
 
 		saved_buffers.clear();
 		current_buffer.buffer = stack_buffer;
@@ -749,7 +770,7 @@ private:
 
 			saved_buffers.push_back(current_buffer);
 			size_t target_size = len > BlockSize ? len : BlockSize;
-			current_buffer.buffer = static_cast<char *>(allocate_memory(target_size));
+			current_buffer.buffer = static_cast<char *>(malloc(target_size));
 			if (!current_buffer.buffer)
 				SPIRV_CROSS_THROW("Out of memory.");
 
@@ -763,6 +784,220 @@ private:
 			current_buffer.offset += len;
 		}
 	}
+};
+
+// Fast O(1) lookup, O(1) clear() dense set for SPIR-V IDs.
+class DenseIdSet
+{
+public:
+	struct Iterator
+	{
+		uint32_t val;
+		bool operator==(const Iterator &other) const SPIRV_CROSS_NOEXCEPT
+		{
+			return val == other.val;
+		}
+		bool operator!=(const Iterator &other) const SPIRV_CROSS_NOEXCEPT
+		{
+			return val != other.val;
+		}
+	};
+
+	inline bool count(uint32_t id) const SPIRV_CROSS_NOEXCEPT
+	{
+		return id < stamps.size() && stamps[id] == gen;
+	}
+
+	inline Iterator find(uint32_t id) const SPIRV_CROSS_NOEXCEPT
+	{
+		return count(id) ? Iterator{ id } : end();
+	}
+
+	inline Iterator end() const SPIRV_CROSS_NOEXCEPT
+	{
+		return Iterator{ 0xffffffffu };
+	}
+
+	inline std::pair<Iterator, bool> insert(uint32_t id)
+	{
+		if (id >= stamps.size())
+			stamps.resize(size_t(id) + 128, 0);
+		if (stamps[id] == gen)
+			return { Iterator{ id }, false };
+		stamps[id] = gen;
+		elem_count++;
+		return { Iterator{ id }, true };
+	}
+
+	inline size_t erase(uint32_t id) SPIRV_CROSS_NOEXCEPT
+	{
+		if (id < stamps.size() && stamps[id] == gen)
+		{
+			stamps[id] = 0;
+			elem_count--;
+			return 1;
+		}
+		return 0;
+	}
+
+	inline bool empty() const SPIRV_CROSS_NOEXCEPT
+	{
+		return elem_count == 0;
+	}
+
+	inline size_t size() const SPIRV_CROSS_NOEXCEPT
+	{
+		return elem_count;
+	}
+
+	inline void clear() SPIRV_CROSS_NOEXCEPT
+	{
+		elem_count = 0;
+		gen++;
+		if (gen == 0)
+		{
+			std::fill(stamps.begin(), stamps.end(), 0u);
+			gen = 1;
+		}
+	}
+
+private:
+	std::vector<uint32_t> stamps;
+	uint32_t gen = 1;
+	size_t elem_count = 0;
+};
+
+// Fast O(1) lookup, O(1) clear() dense map for SPIR-V IDs -> value.
+template <typename T>
+class DenseIdMap
+{
+public:
+	inline T &operator[](uint32_t id)
+	{
+		if (id >= stamps.size())
+		{
+			size_t nsz = size_t(id) + 128;
+			stamps.resize(nsz, 0);
+			values.resize(nsz);
+		}
+		if (stamps[id] != gen)
+		{
+			stamps[id] = gen;
+			values[id] = T();
+		}
+		return values[id];
+	}
+
+	inline void clear() SPIRV_CROSS_NOEXCEPT
+	{
+		gen++;
+		if (gen == 0)
+		{
+			std::fill(stamps.begin(), stamps.end(), 0u);
+			gen = 1;
+		}
+	}
+
+private:
+	std::vector<uint32_t> stamps;
+	std::vector<T> values;
+	uint32_t gen = 1;
+};
+
+// Dense ID -> Meta map with O(1) array lookup and pointer/reference stability via std::deque.
+template <typename K, typename V>
+class DenseStableIdMap
+{
+public:
+	using value_type = std::pair<K, V>;
+	using iterator = typename std::deque<value_type>::iterator;
+	using const_iterator = typename std::deque<value_type>::const_iterator;
+
+	DenseStableIdMap() = default;
+
+	DenseStableIdMap(const DenseStableIdMap &other)
+	{
+		*this = other;
+	}
+
+	DenseStableIdMap &operator=(const DenseStableIdMap &other)
+	{
+		if (this != &other)
+		{
+			entries = other.entries;
+			ptrs.assign(other.ptrs.size(), nullptr);
+			for (auto &e : entries)
+			{
+				uint32_t idx = uint32_t(e.first);
+				if (idx >= ptrs.size())
+					ptrs.resize(size_t(idx) + 1, nullptr);
+				ptrs[idx] = &e.second;
+			}
+		}
+		return *this;
+	}
+
+	DenseStableIdMap(DenseStableIdMap &&other) SPIRV_CROSS_NOEXCEPT
+	    : entries(std::move(other.entries))
+	    , ptrs(std::move(other.ptrs))
+	{
+	}
+
+	DenseStableIdMap &operator=(DenseStableIdMap &&other) SPIRV_CROSS_NOEXCEPT
+	{
+		if (this != &other)
+		{
+			entries = std::move(other.entries);
+			ptrs = std::move(other.ptrs);
+		}
+		return *this;
+	}
+
+	inline void reserve_ids(size_t bound)
+	{
+		if (bound > ptrs.size())
+			ptrs.resize(bound, nullptr);
+	}
+
+	inline V *find_ptr(K id) SPIRV_CROSS_NOEXCEPT
+	{
+		uint32_t idx = uint32_t(id);
+		return idx < ptrs.size() ? ptrs[idx] : nullptr;
+	}
+
+	inline const V *find_ptr(K id) const SPIRV_CROSS_NOEXCEPT
+	{
+		uint32_t idx = uint32_t(id);
+		return idx < ptrs.size() ? ptrs[idx] : nullptr;
+	}
+
+	inline V &operator[](K id)
+	{
+		uint32_t idx = uint32_t(id);
+		if (idx < ptrs.size() && ptrs[idx])
+			return *ptrs[idx];
+		if (idx >= ptrs.size())
+			ptrs.resize(size_t(idx) + 128, nullptr);
+		entries.emplace_back(id, V());
+		V *p = &entries.back().second;
+		ptrs[idx] = p;
+		return *p;
+	}
+
+	inline iterator begin() SPIRV_CROSS_NOEXCEPT { return entries.begin(); }
+	inline iterator end() SPIRV_CROSS_NOEXCEPT { return entries.end(); }
+	inline const_iterator begin() const SPIRV_CROSS_NOEXCEPT { return entries.begin(); }
+	inline const_iterator end() const SPIRV_CROSS_NOEXCEPT { return entries.end(); }
+
+	inline void clear() SPIRV_CROSS_NOEXCEPT
+	{
+		entries.clear();
+		ptrs.clear();
+	}
+
+private:
+	std::deque<value_type> entries;
+	std::vector<V *> ptrs;
 };
 
 } // namespace SPIRV_CROSS_NAMESPACE

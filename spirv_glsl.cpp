@@ -5650,39 +5650,55 @@ void CompilerGLSL::strip_enclosed_expression(string &expr)
 
 bool CompilerGLSL::needs_enclose_expression(const std::string &expr)
 {
-	bool need_parens = false;
+	const size_t n = expr.size();
+	if (n == 0)
+		return false;
 
 	// If the expression starts with a unary we need to enclose to deal with cases where we have back-to-back
 	// unary expressions.
-	if (!expr.empty())
-	{
-		auto c = expr.front();
-		if (c == '-' || c == '+' || c == '!' || c == '~' || c == '&' || c == '*')
-			need_parens = true;
-	}
+	const char *data = expr.data();
+	const char c0 = data[0];
+	if (c0 == '-' || c0 == '+' || c0 == '!' || c0 == '~' || c0 == '&' || c0 == '*')
+		return true;
 
-	if (!need_parens)
+	// For left-associative expressions that don't end with ')' or ']', scanning backwards hits top-level spaces in O(1).
+	const char last = data[n - 1];
+	if (last != ')' && last != ']')
 	{
 		uint32_t paren_count = 0;
-		for (auto c : expr)
+		for (size_t i = n; i > 0; --i)
 		{
-			if (c == '(' || c == '[')
+			char c = data[i - 1];
+			if (c == ')' || c == ']')
 				paren_count++;
-			else if (c == ')' || c == ']')
+			else if (c == '(' || c == '[')
 			{
 				assert(paren_count);
 				paren_count--;
 			}
 			else if (c == ' ' && paren_count == 0)
-			{
-				need_parens = true;
-				break;
-			}
+				return true;
 		}
 		assert(paren_count == 0);
+		return false;
 	}
 
-	return need_parens;
+	uint32_t paren_count = 0;
+	for (size_t i = 0; i < n; ++i)
+	{
+		char c = data[i];
+		if (c == '(' || c == '[')
+			paren_count++;
+		else if (c == ')' || c == ']')
+		{
+			assert(paren_count);
+			paren_count--;
+		}
+		else if (c == ' ' && paren_count == 0)
+			return true;
+	}
+	assert(paren_count == 0);
+	return false;
 }
 
 string CompilerGLSL::enclose_expression(const string &expr)
@@ -5734,6 +5750,34 @@ string CompilerGLSL::address_of_expression(const std::string &expr)
 // Just like to_expression except that we enclose the expression inside parentheses if needed.
 string CompilerGLSL::to_enclosed_expression(uint32_t id, bool register_expression_read)
 {
+	if (ir.ids[id].get_type() == TypeExpression)
+	{
+		auto &e = get<SPIRExpression>(id);
+		if (!e.base_expression && !e.need_transpose && (flattened_structs.empty() || !flattened_structs.count(id)))
+		{
+			if (!invalid_expressions.empty())
+			{
+				if (invalid_expressions.count(id))
+					handle_invalid_expression(id);
+				for (uint32_t dep : e.expression_dependencies)
+					if (invalid_expressions.count(dep))
+						handle_invalid_expression(dep);
+			}
+			if (register_expression_read)
+				track_expression_read(id);
+			if (is_forcing_recompilation())
+				return "_";
+			size_t len = e.expression.size();
+			if (e.cached_needs_enclose < 0 || e.cached_enclose_len != len)
+			{
+				e.cached_needs_enclose = needs_enclose_expression(e.expression) ? 1 : 0;
+				e.cached_enclose_len = len;
+			}
+			if (e.cached_needs_enclose)
+				return join('(', e.expression, ')');
+			return e.expression;
+		}
+	}
 	return enclose_expression(to_expression(id, register_expression_read));
 }
 
@@ -5767,6 +5811,11 @@ string CompilerGLSL::to_unpacked_expression(uint32_t id, bool register_expressio
 
 string CompilerGLSL::to_enclosed_unpacked_expression(uint32_t id, bool register_expression_read)
 {
+	if (!has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID) &&
+	    !has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked))
+	{
+		return to_enclosed_expression(id, register_expression_read);
+	}
 	return enclose_expression(to_unpacked_expression(id, register_expression_read));
 }
 
@@ -6030,37 +6079,17 @@ string CompilerGLSL::to_atomic_ptr_expression(uint32_t id)
 
 string CompilerGLSL::to_expression(uint32_t id, bool register_expression_read)
 {
-	auto itr = invalid_expressions.find(id);
-	if (itr != end(invalid_expressions))
-		handle_invalid_expression(id);
-
-	if (ir.ids[id].get_type() == TypeExpression)
+	if (!invalid_expressions.empty())
 	{
-		// We might have a more complex chain of dependencies.
-		// A possible scenario is that we
-		//
-		// %1 = OpLoad
-		// %2 = OpDoSomething %1 %1. here %2 will have a dependency on %1.
-		// %3 = OpDoSomethingAgain %2 %2. Here %3 will lose the link to %1 since we don't propagate the dependencies like that.
-		// OpStore %1 %foo // Here we can invalidate %1, and hence all expressions which depend on %1. Only %2 will know since it's part of invalid_expressions.
-		// %4 = OpDoSomethingAnotherTime %3 %3 // If we forward all expressions we will see %1 expression after store, not before.
-		//
-		// However, we can propagate up a list of depended expressions when we used %2, so we can check if %2 is invalid when reading %3 after the store,
-		// and see that we should not forward reads of the original variable.
-		//
-		// Handling an invalid dependency again changes nothing unless an expression was invalidated in the meantime.
-		// Both sets involved only grow during a pass, so their sizes tell whether that happened.
-		if (!invalid_expressions.empty())
+		if (invalid_expressions.count(id))
+			handle_invalid_expression(id);
+
+		if (ir.ids[id].get_type() == TypeExpression)
 		{
 			auto &expr = get<SPIRExpression>(id);
-			auto stamp = uint32_t(invalid_expressions.size() + composite_insert_overwritten.size());
-			if (expr.invalidation_check_stamp != stamp)
-			{
-				for (uint32_t dep : expr.expression_dependencies)
-					if (invalid_expressions.find(dep) != end(invalid_expressions))
-						handle_invalid_expression(dep);
-				expr.invalidation_check_stamp = stamp;
-			}
+			for (uint32_t dep : expr.expression_dependencies)
+				if (invalid_expressions.count(dep))
+					handle_invalid_expression(dep);
 		}
 	}
 
@@ -6085,7 +6114,7 @@ string CompilerGLSL::to_expression(uint32_t id, bool register_expression_read)
 			return convert_row_major_matrix(e.expression, value_type, physical_type_id,
 			                                is_packed, relaxed);
 		}
-		else if (flattened_structs.count(id))
+		else if (!flattened_structs.empty() && flattened_structs.count(id))
 		{
 			return load_flattened_struct(e.expression, get<SPIRType>(e.expression_type));
 		}
@@ -7550,7 +7579,10 @@ SPIRExpression &CompilerGLSL::emit_op(uint32_t result_type, uint32_t result_id, 
 	{
 		// If expression isn't immutable, bind it to a temporary and make the new temporary immutable (they always are).
 		statement(declare_temporary(result_type, result_id), rhs, ";");
-		return set<SPIRExpression>(result_id, to_name(result_id), result_type, true);
+		auto &e = set<SPIRExpression>(result_id, to_name(result_id), result_type, true);
+		e.cached_needs_enclose = 0;
+		e.cached_enclose_len = e.expression.size();
+		return e;
 	}
 }
 
@@ -7593,7 +7625,12 @@ void CompilerGLSL::emit_transposed_op(uint32_t result_type, uint32_t result_id, 
 void CompilerGLSL::emit_unary_op(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op)
 {
 	bool forward = should_forward(op0);
-	emit_op(result_type, result_id, join(op, to_enclosed_unpacked_expression(op0)), forward);
+	auto &e = emit_op(result_type, result_id, join(op, to_enclosed_unpacked_expression(op0)), forward);
+	if (forward && !forced_temporaries.count(result_id))
+	{
+		e.cached_needs_enclose = 1;
+		e.cached_enclose_len = e.expression.size();
+	}
 	inherit_expression_dependencies(result_id, op0);
 }
 
@@ -7601,7 +7638,12 @@ void CompilerGLSL::emit_unary_op_cast(uint32_t result_type, uint32_t result_id, 
 {
 	auto &type = get<SPIRType>(result_type);
 	bool forward = should_forward(op0);
-	emit_op(result_type, result_id, join(type_to_glsl(type), "(", op, to_enclosed_unpacked_expression(op0), ")"), forward);
+	auto &e = emit_op(result_type, result_id, join(type_to_glsl(type), "(", op, to_enclosed_unpacked_expression(op0), ")"), forward);
+	if (forward && !forced_temporaries.count(result_id))
+	{
+		e.cached_needs_enclose = 0;
+		e.cached_enclose_len = e.expression.size();
+	}
 	inherit_expression_dependencies(result_id, op0);
 }
 
@@ -7621,8 +7663,13 @@ void CompilerGLSL::emit_binary_op(uint32_t result_type, uint32_t result_id, uint
 	                               type_is_floating_point(get<SPIRType>(result_type));
 	bool forward = should_forward(op0) && should_forward(op1) && !force_temporary_precise;
 
-	emit_op(result_type, result_id,
-	        join(to_enclosed_unpacked_expression(op0), " ", op, " ", to_enclosed_unpacked_expression(op1)), forward);
+	auto &e = emit_op(result_type, result_id,
+	                  join(to_enclosed_unpacked_expression(op0), " ", op, " ", to_enclosed_unpacked_expression(op1)), forward);
+	if (forward && !forced_temporaries.count(result_id))
+	{
+		e.cached_needs_enclose = 1;
+		e.cached_enclose_len = e.expression.size();
+	}
 
 	inherit_expression_dependencies(result_id, op0);
 	inherit_expression_dependencies(result_id, op1);
@@ -7793,7 +7840,12 @@ void CompilerGLSL::emit_binary_op_cast(uint32_t result_type, uint32_t result_id,
 void CompilerGLSL::emit_unary_func_op(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op)
 {
 	bool forward = should_forward(op0);
-	emit_op(result_type, result_id, join(op, "(", to_unpacked_expression(op0), ")"), forward);
+	auto &e = emit_op(result_type, result_id, join(op, "(", to_unpacked_expression(op0), ")"), forward);
+	if (forward && !forced_temporaries.count(result_id))
+	{
+		e.cached_needs_enclose = 0;
+		e.cached_enclose_len = e.expression.size();
+	}
 	inherit_expression_dependencies(result_id, op0);
 }
 
@@ -7804,8 +7856,13 @@ void CompilerGLSL::emit_binary_func_op(uint32_t result_type, uint32_t result_id,
 	const auto &type = get_type(result_type);
 	bool must_forward = type_is_opaque_value(type);
 	bool forward = must_forward || (should_forward(op0) && should_forward(op1));
-	emit_op(result_type, result_id, join(op, "(", to_unpacked_expression(op0), ", ", to_unpacked_expression(op1), ")"),
-	        forward);
+	auto &e = emit_op(result_type, result_id, join(op, "(", to_unpacked_expression(op0), ", ", to_unpacked_expression(op1), ")"),
+	                  forward);
+	if (forward && !forced_temporaries.count(result_id))
+	{
+		e.cached_needs_enclose = 0;
+		e.cached_enclose_len = e.expression.size();
+	}
 	inherit_expression_dependencies(result_id, op0);
 	inherit_expression_dependencies(result_id, op1);
 }
@@ -8032,10 +8089,15 @@ void CompilerGLSL::emit_trinary_func_op(uint32_t result_type, uint32_t result_id
                                         uint32_t op2, const char *op)
 {
 	bool forward = should_forward(op0) && should_forward(op1) && should_forward(op2);
-	emit_op(result_type, result_id,
-	        join(op, "(", to_unpacked_expression(op0), ", ", to_unpacked_expression(op1), ", ",
-	             to_unpacked_expression(op2), ")"),
-	        forward);
+	auto &e = emit_op(result_type, result_id,
+	                  join(op, "(", to_unpacked_expression(op0), ", ", to_unpacked_expression(op1), ", ",
+	                       to_unpacked_expression(op2), ")"),
+	                  forward);
+	if (forward && !forced_temporaries.count(result_id))
+	{
+		e.cached_needs_enclose = 0;
+		e.cached_enclose_len = e.expression.size();
+	}
 
 	inherit_expression_dependencies(result_id, op0);
 	inherit_expression_dependencies(result_id, op1);
@@ -8046,10 +8108,15 @@ void CompilerGLSL::emit_quaternary_func_op(uint32_t result_type, uint32_t result
                                            uint32_t op2, uint32_t op3, const char *op)
 {
 	bool forward = should_forward(op0) && should_forward(op1) && should_forward(op2) && should_forward(op3);
-	emit_op(result_type, result_id,
-	        join(op, "(", to_unpacked_expression(op0), ", ", to_unpacked_expression(op1), ", ",
-	             to_unpacked_expression(op2), ", ", to_unpacked_expression(op3), ")"),
-	        forward);
+	auto &e = emit_op(result_type, result_id,
+	                  join(op, "(", to_unpacked_expression(op0), ", ", to_unpacked_expression(op1), ", ",
+	                       to_unpacked_expression(op2), ", ", to_unpacked_expression(op3), ")"),
+	                  forward);
+	if (forward && !forced_temporaries.count(result_id))
+	{
+		e.cached_needs_enclose = 0;
+		e.cached_enclose_len = e.expression.size();
+	}
 
 	inherit_expression_dependencies(result_id, op0);
 	inherit_expression_dependencies(result_id, op1);
@@ -14336,7 +14403,12 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		// A shuffle is trivial in that it doesn't actually *do* anything.
 		// We inherit the forwardedness from our arguments to avoid flushing out to temporaries when it's not really needed.
 
-		emit_op(result_type, id, expr, should_fwd, trivial_forward);
+		auto &e = emit_op(result_type, id, expr, should_fwd, trivial_forward);
+		if (should_fwd && !forced_temporaries.count(id))
+		{
+			e.cached_needs_enclose = 0;
+			e.cached_enclose_len = e.expression.size();
+		}
 
 		inherit_expression_dependencies(id, vec0);
 		if (vec0 != vec1)
@@ -21421,18 +21493,41 @@ std::string CompilerGLSL::format_float(float value) const
 	if (float_formatter)
 		return float_formatter->format_float(value);
 
-	// default behavior
-	// Printing the exact decimal expansion is slow, and a constant is formatted again
-	// for every use in every pass, so remember the result.
-	uint32_t bits;
+	uint32_t bits = 0;
 	memcpy(&bits, &value, sizeof(bits));
-	auto itr = formatted_floats.find(bits);
-	if (itr != end(formatted_floats))
-		return itr->second;
 
-	auto str = convert_to_string(value, current_locale_radix_character);
-	formatted_floats[bits] = str;
-	return str;
+	// Fast paths for ubiquitous exact IEEE-754 float constants.
+	switch (bits)
+	{
+	case 0x00000000u: return "0.0";
+	case 0x80000000u: return "-0.0";
+	case 0x3f800000u: return "1.0";
+	case 0xbf800000u: return "-1.0";
+	case 0x3f000000u: return "0.5";
+	case 0xbf000000u: return "-0.5";
+	case 0x3e800000u: return "0.25";
+	case 0xbe800000u: return "-0.25";
+	case 0x40000000u: return "2.0";
+	case 0xc0000000u: return "-2.0";
+	case 0x40400000u: return "3.0";
+	case 0x40800000u: return "4.0";
+	case 0x40a00000u: return "5.0";
+	case 0x41000000u: return "8.0";
+	default: break;
+	}
+
+	if (float_str_cache.empty())
+		float_str_cache.resize(256);
+
+	uint32_t slot = ((bits ^ (bits >> 16)) * 2654435761u) >> 24;
+	auto &entry = float_str_cache[slot];
+	if (entry.valid && entry.bits == bits)
+		return entry.str;
+
+	entry.bits = bits;
+	entry.valid = true;
+	entry.str = convert_to_string(value, current_locale_radix_character);
+	return entry.str;
 }
 
 std::string CompilerGLSL::format_double(double value) const

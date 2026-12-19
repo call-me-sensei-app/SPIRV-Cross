@@ -148,6 +148,7 @@ void ParsedIR::set_id_bounds(uint32_t bounds)
 		ids.emplace_back(pool_group.get());
 
 	block_meta.resize(bounds);
+	meta.reserve_ids(bounds);
 }
 
 // Roll our own versions of these functions to avoid potential locale shenanigans.
@@ -642,11 +643,6 @@ const Bitset &ParsedIR::get_member_decoration_bitset(TypeID id, uint32_t index) 
 		return cleared_bitset;
 }
 
-bool ParsedIR::has_decoration(ID id, Decoration decoration) const
-{
-	return get_decoration_bitset(id).get(decoration);
-}
-
 uint32_t ParsedIR::get_decoration(ID id, Decoration decoration) const
 {
 	auto *m = find_meta(id);
@@ -855,18 +851,6 @@ uint32_t ParsedIR::get_member_decoration(TypeID id, uint32_t index, Decoration d
 	}
 }
 
-const Bitset &ParsedIR::get_decoration_bitset(ID id) const
-{
-	auto *m = find_meta(id);
-	if (m)
-	{
-		auto &dec = m->decoration;
-		return dec.decoration_flags;
-	}
-	else
-		return cleared_bitset;
-}
-
 void ParsedIR::set_member_decoration_string(TypeID id, uint32_t index, Decoration decoration, const string &argument)
 {
 	auto &m = meta[id];
@@ -974,6 +958,7 @@ uint32_t ParsedIR::increase_bound_by(uint32_t incr_amount)
 		ids.emplace_back(pool_group.get());
 
 	block_meta.resize(new_bound);
+	meta.reserve_ids(new_bound);
 	return uint32_t(curr_bound);
 }
 
@@ -1040,16 +1025,6 @@ void ParsedIR::add_typed_id(Types type, ID id)
 		remove_typed_id(ids[id].get_type(), id);
 		ids_for_type[type].push_back(id);
 	}
-}
-
-const Meta *ParsedIR::find_meta(ID id) const
-{
-	return meta.find(id);
-}
-
-Meta *ParsedIR::find_meta(ID id)
-{
-	return meta.find(id);
 }
 
 ParsedIR::LoopLock ParsedIR::create_loop_hard_lock() const

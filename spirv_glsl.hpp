@@ -950,7 +950,7 @@ protected:
 
 	// Usage tracking. If a temporary is used more than once, use the temporary instead to
 	// avoid AST explosion when SPIRV is generated with pure SSA and doesn't write stuff to variables.
-	std::unordered_map<uint32_t, uint32_t> expression_usage_counts;
+	DenseIdMap<uint32_t> expression_usage_counts;
 	void track_expression_read(uint32_t id);
 
 	SmallVector<std::string> forced_extensions;
@@ -1121,9 +1121,6 @@ protected:
 
 	char current_locale_radix_character = '.';
 
-	// Results of the default format_float(), keyed by the bits of the value.
-	mutable std::unordered_map<uint32_t, std::string> formatted_floats;
-
 	void fixup_type_alias();
 	void reorder_type_alias();
 	void fixup_anonymous_struct_names();
@@ -1142,6 +1139,13 @@ protected:
 	std::unordered_set<uint32_t> masked_output_builtins;
 
 	FloatFormatter *float_formatter = nullptr;
+	struct FloatStrCacheEntry
+	{
+		uint32_t bits = 0;
+		bool valid = false;
+		std::string str;
+	};
+	mutable std::vector<FloatStrCacheEntry> float_str_cache;
 	std::string format_float(float value) const;
 	std::string format_double(double value) const;
 

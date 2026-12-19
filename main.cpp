@@ -65,11 +65,29 @@ static inline void THROW(const char *str)
 struct CLIParser;
 struct CLICallbacks
 {
-	void add(const char *cli, const function<void(CLIParser &)> &func)
+	CLICallbacks(int argc_ = 0, char *argv_[] = nullptr)
 	{
-		callbacks[cli] = func;
+		for (int i = 0; i < argc_; i++)
+		{
+			if (argv_[i][0] == '-')
+				dash_args.push_back(argv_[i]);
+		}
 	}
-	unordered_map<string, function<void(CLIParser &)>> callbacks;
+
+	template <typename F>
+	void add(const char *cli, F &&func)
+	{
+		for (const char *arg : dash_args)
+		{
+			if (strcmp(arg, cli) == 0)
+			{
+				callbacks.emplace_back(cli, std::forward<F>(func));
+				return;
+			}
+		}
+	}
+	SmallVector<const char *> dash_args;
+	std::vector<std::pair<const char *, function<void(CLIParser &)>>> callbacks;
 	function<void()> error_handler;
 	function<void(const char *)> default_handler;
 };
@@ -100,13 +118,21 @@ struct CLIParser
 				}
 				else
 				{
-					auto itr = cbs.callbacks.find(next);
-					if (itr == ::end(cbs.callbacks))
+					function<void(CLIParser &)> *handler = nullptr;
+					for (auto &cb : cbs.callbacks)
+					{
+						if (strcmp(cb.first, next) == 0)
+						{
+							handler = &cb.second;
+							break;
+						}
+					}
+					if (!handler)
 					{
 						THROW("Invalid argument");
 					}
 
-					itr->second(*this);
+					(*handler)(*this);
 				}
 			}
 
@@ -265,7 +291,7 @@ static vector<uint32_t> read_spirv_file(const char *path)
 	return spirv;
 }
 
-static bool write_string_to_file(const char *path, const char *string)
+static bool write_string_to_file(const char *path, const std::string &str)
 {
 	FILE *file = fopen(path, "w");
 	if (!file)
@@ -274,7 +300,8 @@ static bool write_string_to_file(const char *path, const char *string)
 		return false;
 	}
 
-	fprintf(file, "%s", string);
+	if (!str.empty())
+		fwrite(str.data(), 1, str.size(), file);
 	fclose(file);
 	return true;
 }
@@ -1566,13 +1593,17 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 	}
 
 	ShaderResources res;
+	const bool need_resources = args.remove_unused || args.flatten_ubo || !args.pls_in.empty() ||
+	                            !args.pls_out.empty() || !args.remaps.empty() ||
+	                            !args.interface_variable_renames.empty() ||
+	                            (args.hlsl && !args.hlsl_attr_remap_named.empty()) || args.dump_resources;
 	if (args.remove_unused)
 	{
 		auto active = compiler->get_active_interface_variables();
 		res = compiler->get_shader_resources(active);
 		compiler->set_enabled_interface_variables(std::move(active));
 	}
-	else
+	else if (need_resources)
 		res = compiler->get_shader_resources();
 
 	if (args.flatten_ubo)
@@ -1583,9 +1614,12 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 			compiler->flatten_buffer_block(ubo.id);
 	}
 
-	auto pls_inputs = remap_pls(args.pls_in, res.stage_inputs, &res.subpass_inputs);
-	auto pls_outputs = remap_pls(args.pls_out, res.stage_outputs, nullptr);
-	compiler->remap_pixel_local_storage(std::move(pls_inputs), std::move(pls_outputs));
+	if (!args.pls_in.empty() || !args.pls_out.empty())
+	{
+		auto pls_inputs = remap_pls(args.pls_in, res.stage_inputs, &res.subpass_inputs);
+		auto pls_outputs = remap_pls(args.pls_out, res.stage_outputs, nullptr);
+		compiler->remap_pixel_local_storage(std::move(pls_inputs), std::move(pls_outputs));
+	}
 
 	for (auto &ext : args.extensions)
 		compiler->require_extension(ext);
@@ -1668,18 +1702,13 @@ static string compile_iteration(const CLIArguments &args, std::vector<uint32_t> 
 		print_capabilities_and_extensions(*compiler);
 	}
 
-	// A single compile is the last thing the process does, so taking the compiler apart
-	// would only delay the exit. When iterating, every compiler but the last has to go.
-	if (args.iterations == 1)
-		(void)compiler.release();
-
 	return ret;
 }
 
 static int main_inner(int argc, char *argv[])
 {
 	CLIArguments args;
-	CLICallbacks cbs;
+	CLICallbacks cbs(argc - 1, argv + 1);
 
 	cbs.add("--help", [](CLIParser &parser) {
 		print_help();
@@ -2117,7 +2146,7 @@ static int main_inner(int argc, char *argv[])
 		compiler.set_format(args.reflect);
 		auto json = compiler.compile();
 		if (args.output)
-			write_string_to_file(args.output, json.c_str());
+			write_string_to_file(args.output, json);
 		else
 			printf("%s", json.c_str());
 		return EXIT_SUCCESS;
@@ -2134,7 +2163,7 @@ static int main_inner(int argc, char *argv[])
 	}
 
 	if (args.output)
-		write_string_to_file(args.output, compiled_output.c_str());
+		write_string_to_file(args.output, compiled_output);
 	else
 		printf("%s", compiled_output.c_str());
 

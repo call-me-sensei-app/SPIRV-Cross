@@ -1593,16 +1593,6 @@ uint32_t Compiler::get_extended_member_decoration(uint32_t type, uint32_t index,
 	return dec.extended.values[decoration];
 }
 
-bool Compiler::has_extended_decoration(uint32_t id, ExtendedDecorations decoration) const
-{
-	auto *m = ir.find_meta(id);
-	if (!m)
-		return false;
-
-	auto &dec = m->decoration;
-	return dec.extended.flags.get(decoration);
-}
-
 bool Compiler::has_extended_member_decoration(uint32_t type, uint32_t index, ExtendedDecorations decoration) const
 {
 	auto *m = ir.find_meta(type);
@@ -1655,16 +1645,6 @@ const std::string Compiler::get_block_fallback_name(VariableID id) const
 		return get_name(id);
 }
 
-const Bitset &Compiler::get_decoration_bitset(ID id) const
-{
-	return ir.get_decoration_bitset(id);
-}
-
-bool Compiler::has_decoration(ID id, Decoration decoration) const
-{
-	return ir.has_decoration(id, decoration);
-}
-
 const string &Compiler::get_decoration_string(ID id, Decoration decoration) const
 {
 	return ir.get_decoration_string(id, decoration);
@@ -1673,11 +1653,6 @@ const string &Compiler::get_decoration_string(ID id, Decoration decoration) cons
 const string &Compiler::get_member_decoration_string(TypeID id, uint32_t index, Decoration decoration) const
 {
 	return ir.get_member_decoration_string(id, index, decoration);
-}
-
-uint32_t Compiler::get_decoration(ID id, Decoration decoration) const
-{
-	return ir.get_decoration(id, decoration);
 }
 
 void Compiler::unset_decoration(ID id, Decoration decoration)
@@ -2698,6 +2673,14 @@ void Compiler::add_active_interface_variable(uint32_t var_id)
 
 void Compiler::inherit_expression_dependencies(uint32_t dst, uint32_t source_expression)
 {
+	if (!is_position_invariant())
+	{
+		// Don't inherit any expression dependencies if the expression in dst
+		// is not a forwarded temporary.
+		if (!forwarded_temporaries.count(dst) || forced_temporaries.count(dst))
+			return;
+	}
+
 	auto *ptr_e = maybe_get<SPIRExpression>(dst);
 
 	if (is_position_invariant() && ptr_e && maybe_get<SPIRExpression>(source_expression))
@@ -2709,8 +2692,7 @@ void Compiler::inherit_expression_dependencies(uint32_t dst, uint32_t source_exp
 
 	// Don't inherit any expression dependencies if the expression in dst
 	// is not a forwarded temporary.
-	if (forwarded_temporaries.find(dst) == end(forwarded_temporaries) ||
-	    forced_temporaries.find(dst) != end(forced_temporaries))
+	if (!forwarded_temporaries.count(dst) || forced_temporaries.count(dst))
 	{
 		return;
 	}
@@ -2729,52 +2711,89 @@ void Compiler::inherit_expression_dependencies(uint32_t dst, uint32_t source_exp
 		return;
 
 	auto &e_deps = e.expression_dependencies;
-	auto &s_deps = s->expression_dependencies;
+	const auto &s_deps = s->expression_dependencies;
+	const ID src_id(source_expression);
 
-	// If we depend on a expression, we also depend on all sub-dependencies from source.
-	// Dependency lists are kept sorted and free of duplicates, so this is a three-way merge.
-	const size_t e_count = e_deps.size();
-	const size_t s_count = s_deps.size();
-	uint32_t stack_merged[64];
-	SmallVector<uint32_t> heap_merged;
-	uint32_t *merged = stack_merged;
-	if (e_count + s_count + 1 > sizeof(stack_merged) / sizeof(stack_merged[0]))
+	// Both e_deps and s_deps are maintained in strictly sorted unique order.
+	if (s_deps.empty())
 	{
-		heap_merged.resize(e_count + s_count + 1);
-		merged = heap_merged.data();
+		auto it = std::lower_bound(e_deps.begin(), e_deps.end(), src_id);
+		if (it == e_deps.end() || *it != src_id)
+			e_deps.insert(it, src_id);
+		return;
 	}
 
-	const uint32_t no_id = ~0u;
-	const ID *e_ptr = e_deps.data();
-	const ID *s_ptr = s_deps.data();
-	size_t e_index = 0;
-	size_t s_index = 0;
-	uint32_t source_id = source_expression;
-	size_t count = 0;
-	for (;;)
+	if (e_deps.empty())
 	{
-		uint32_t e_id = e_index < e_count ? uint32_t(e_ptr[e_index]) : no_id;
-		uint32_t s_id = s_index < s_count ? uint32_t(s_ptr[s_index]) : no_id;
-		uint32_t next = min(min(e_id, s_id), source_id);
-		if (next == no_id)
-			break;
-		merged[count++] = next;
-		if (e_id == next)
-			e_index++;
-		if (s_id == next)
-			s_index++;
-		if (source_id == next)
-			source_id = no_id;
+		e_deps.reserve(s_deps.size() + 1);
+		bool inserted_src = false;
+		for (size_t i = 0, n = s_deps.size(); i < n; i++)
+		{
+			ID sv = s_deps[i];
+			if (!inserted_src && src_id <= sv)
+			{
+				e_deps.push_back(src_id);
+				inserted_src = true;
+				if (src_id == sv)
+					continue;
+			}
+			e_deps.push_back(sv);
+		}
+		if (!inserted_src)
+			e_deps.push_back(src_id);
+		return;
 	}
 
-	// The merge contains everything which was there before, so equal sizes mean nothing was added.
-	if (count != e_count)
+	// O(|e| + |s|) sorted union merge with src_id into reusable scratch buffer.
+	scratch_expression_deps.clear();
+	scratch_expression_deps.reserve(e_deps.size() + s_deps.size() + 1);
+	size_t ei = 0, en = e_deps.size();
+	size_t si = 0, sn = s_deps.size();
+	bool src_done = false;
+
+	auto push_uniq = [&](ID v) {
+		if (!src_done && src_id <= v)
+		{
+			if (scratch_expression_deps.empty() || scratch_expression_deps.back() != src_id)
+				scratch_expression_deps.push_back(src_id);
+			src_done = true;
+			if (src_id == v)
+				return;
+		}
+		if (scratch_expression_deps.empty() || scratch_expression_deps.back() != v)
+			scratch_expression_deps.push_back(v);
+	};
+
+	while (ei < en && si < sn)
 	{
-		e_deps.resize(count);
-		for (size_t i = 0; i < count; i++)
-			e_deps[i] = merged[i];
-		e.invalidation_check_stamp = 0;
+		ID ev = e_deps[ei];
+		ID sv = s_deps[si];
+		if (ev < sv)
+		{
+			push_uniq(ev);
+			ei++;
+		}
+		else if (sv < ev)
+		{
+			push_uniq(sv);
+			si++;
+		}
+		else
+		{
+			push_uniq(ev);
+			ei++;
+			si++;
+		}
 	}
+	while (ei < en)
+		push_uniq(e_deps[ei++]);
+	while (si < sn)
+		push_uniq(s_deps[si++]);
+	if (!src_done)
+		scratch_expression_deps.push_back(src_id);
+
+	e_deps.clear();
+	e_deps.insert(e_deps.end(), scratch_expression_deps.begin(), scratch_expression_deps.end());
 }
 
 SmallVector<EntryPoint> Compiler::get_entry_points_and_stages() const
@@ -3488,6 +3507,20 @@ Compiler::AnalyzeVariableScopeAccessHandler::AnalyzeVariableScopeAccessHandler(C
     : OpcodeHandler(compiler_)
     , entry(entry_)
 {
+	uint32_t bound = compiler.get_current_id_bound();
+	temp_first_block.assign(bound, 0);
+	result_id_to_type.assign(bound, 0);
+	has_rvalue_forward_children.assign(bound, 0);
+}
+
+void Compiler::AnalyzeVariableScopeAccessHandler::add_rvalue_forward_child(uint32_t parent_id, uint32_t child_id)
+{
+	if (parent_id >= has_rvalue_forward_children.size())
+		has_rvalue_forward_children.resize(parent_id + 1, 0);
+	has_rvalue_forward_children[parent_id] = 1;
+	auto &children = rvalue_forward_children[parent_id];
+	if (std::find(children.begin(), children.end(), child_id) == children.end())
+		children.push_back(child_id);
 }
 
 bool Compiler::AnalyzeVariableScopeAccessHandler::follow_function_call(const SPIRFunction &)
@@ -3554,15 +3587,35 @@ void Compiler::AnalyzeVariableScopeAccessHandler::notify_variable_access(uint32_
 		return;
 
 	// Access chains used in multiple blocks mean hoisting all the variables used to construct the access chain as not all backends can use pointers.
-	auto itr = rvalue_forward_children.find(id);
-	if (itr != end(rvalue_forward_children))
-		for (auto child_id : itr->second)
-			notify_variable_access(child_id, block);
+	if (id < has_rvalue_forward_children.size() && has_rvalue_forward_children[id])
+	{
+		auto itr = rvalue_forward_children.find(id);
+		if (itr != end(rvalue_forward_children))
+			for (auto child_id : itr->second)
+				notify_variable_access(child_id, block);
+	}
 
 	if (id_is_phi_variable(id))
 		accessed_variables_to_block[id].insert(block);
 	else if (id_is_potential_temporary(id))
-		accessed_temporaries_to_block[id].insert(block);
+	{
+		if (id >= temp_first_block.size())
+			temp_first_block.resize(id + 1, 0);
+		uint32_t &first = temp_first_block[id];
+		if (first == 0)
+			first = block;
+		else if (first != block)
+		{
+			auto &blocks = temp_multi_block_map[id];
+			if (blocks.empty())
+			{
+				multi_block_temporaries.push_back(id);
+				blocks.push_back(first);
+			}
+			if (std::find(blocks.begin(), blocks.end(), block) == blocks.end())
+				blocks.push_back(block);
+		}
+	}
 }
 
 bool Compiler::AnalyzeVariableScopeAccessHandler::id_is_phi_variable(uint32_t id) const
@@ -3588,7 +3641,9 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle_terminator(const SPIRBl
 	{
 	case SPIRBlock::Return:
 		if (block.return_value)
+		{
 			notify_variable_access(block.return_value, block.self);
+		}
 		break;
 
 	case SPIRBlock::Select:
@@ -3613,12 +3668,14 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 		// If we need to hoist the temporary, the temporary type is the input, not the result.
 		if (op == OpConvertUToAccelerationStructureKHR)
 		{
-			auto itr = result_id_to_type.find(args[2]);
-			if (itr != result_id_to_type.end())
-				result_type = itr->second;
+			if (args[2] < result_id_to_type.size() && result_id_to_type[args[2]] != 0)
+				result_type = result_id_to_type[args[2]];
 		}
 
+		if (result_id >= result_id_to_type.size())
+			result_id_to_type.resize(result_id + 1, 0);
 		result_id_to_type[result_id] = result_type;
+
 	}
 
 	switch (op)
@@ -3662,14 +3719,14 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 		if (var)
 		{
 			accessed_variables_to_block[var->self].insert(current_block->self);
-			rvalue_forward_children[args[1]].insert(var->self);
+			add_rvalue_forward_child(args[1], var->self);
 		}
 
 		// args[2] might be another access chain we have to track use of.
 		for (uint32_t i = 2; i < length; i++)
 		{
 			notify_variable_access(args[i], current_block->self);
-			rvalue_forward_children[args[1]].insert(args[i]);
+			add_rvalue_forward_child(args[1], args[i]);
 		}
 
 		// Also keep track of the access chain pointer itself.
@@ -3764,7 +3821,7 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 		// we must defer access of args[2] until it's used.
 		auto &type = compiler.get<SPIRType>(args[0]);
 		if (compiler.type_is_opaque_value(type))
-			rvalue_forward_children[args[1]].insert(args[2]);
+			add_rvalue_forward_child(args[1], args[2]);
 		break;
 	}
 
@@ -3826,7 +3883,9 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 	case OpExtInst:
 	{
 		for (uint32_t i = 4; i < length; i++)
+		{
 			notify_variable_access(args[i], current_block->self);
+		}
 		notify_variable_access(args[1], current_block->self);
 
 		uint32_t extension_set = args[2];
@@ -3872,6 +3931,11 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 		// Some GLSL builtins access a pointer.
 
 	case OpCompositeInsert:
+		// Specialize for opcode which contains literals.
+		for (uint32_t i = 1; i < 4; i++)
+			notify_variable_access(args[i], current_block->self);
+		break;
+
 	case OpVectorShuffle:
 		// Specialize for opcode which contains literals.
 		for (uint32_t i = 1; i < 4; i++)
@@ -3884,12 +3948,19 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 			notify_variable_access(args[i], current_block->self);
 		break;
 
+	case OpCompositeConstruct:
+		for (uint32_t i = 1; i < length; i++)
+			notify_variable_access(args[i], current_block->self);
+		break;
+
 	case OpImageWrite:
 		for (uint32_t i = 0; i < length; i++)
 		{
 			// Argument 3 is a literal.
 			if (i != 3)
+			{
 				notify_variable_access(args[i], current_block->self);
+			}
 		}
 		break;
 
@@ -3909,7 +3980,9 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 		{
 			// Argument 4 is a literal.
 			if (i != 4)
+			{
 				notify_variable_access(args[i], current_block->self);
+			}
 		}
 		break;
 
@@ -3929,7 +4002,9 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 		{
 			// Argument 5 is a literal.
 			if (i != 5)
+			{
 				notify_variable_access(args[i], current_block->self);
+			}
 		}
 		break;
 
@@ -4248,11 +4323,11 @@ void Compiler::analyze_variable_scope(SPIRFunction &entry, AnalyzeVariableScopeA
 		}
 	}
 
-	for (auto &var : handler.accessed_temporaries_to_block)
+	for (uint32_t temp_id : handler.multi_block_temporaries)
 	{
-		auto itr = handler.result_id_to_type.find(var.first);
+		uint32_t res_type_id = temp_id < handler.result_id_to_type.size() ? handler.result_id_to_type[temp_id] : 0;
 
-		if (itr == end(handler.result_id_to_type))
+		if (res_type_id == 0)
 		{
 			// We found a false positive ID being used, ignore.
 			// This should probably be an assert.
@@ -4260,7 +4335,7 @@ void Compiler::analyze_variable_scope(SPIRFunction &entry, AnalyzeVariableScopeA
 		}
 
 		// There is no point in doing domination analysis for opaque types.
-		auto &type = get<SPIRType>(itr->second);
+		auto &type = get<SPIRType>(res_type_id);
 		if (type_is_opaque_value(type))
 			continue;
 
@@ -4269,7 +4344,7 @@ void Compiler::analyze_variable_scope(SPIRFunction &entry, AnalyzeVariableScopeA
 		bool used_in_header_hoisted_continue_block = false;
 
 		// Figure out which block is dominating all accesses of those temporaries.
-		auto &blocks = var.second;
+		auto &blocks = handler.temp_multi_block_map[temp_id];
 		for (auto &block : blocks)
 		{
 			builder.add_block(block);
@@ -4299,11 +4374,11 @@ void Compiler::analyze_variable_scope(SPIRFunction &entry, AnalyzeVariableScopeA
 		{
 			// If we touch a variable in the dominating block, this is the expected setup.
 			// SPIR-V normally mandates this, but we have extra cases for temporary use inside loops.
-			bool first_use_is_dominator = blocks.count(dominating_block) != 0;
+			bool first_use_is_dominator = std::find(blocks.begin(), blocks.end(), dominating_block) != blocks.end();
 
 			if (!first_use_is_dominator || force_temporary)
 			{
-				if (handler.access_chain_expressions.count(var.first))
+				if (handler.access_chain_expressions.count(temp_id))
 				{
 					// Exceptionally rare case.
 					// We cannot declare temporaries of access chains (except on MSL perhaps with pointers).
@@ -4329,11 +4404,11 @@ void Compiler::analyze_variable_scope(SPIRFunction &entry, AnalyzeVariableScopeA
 					// This should be very rare, but if we try to declare a temporary inside a loop,
 					// and that temporary is used outside the loop as well (spirv-opt inliner likes this)
 					// we should actually emit the temporary outside the loop.
-					hoisted_temporaries.insert(var.first);
-					forced_temporaries.insert(var.first);
+					hoisted_temporaries.insert(temp_id);
+					forced_temporaries.insert(temp_id);
 
 					auto &block_temporaries = get<SPIRBlock>(dominating_block).declare_temporary;
-					block_temporaries.emplace_back(handler.result_id_to_type[var.first], var.first);
+					block_temporaries.emplace_back(res_type_id, temp_id);
 				}
 			}
 			else if (blocks.size() > 1)
@@ -4344,7 +4419,7 @@ void Compiler::analyze_variable_scope(SPIRFunction &entry, AnalyzeVariableScopeA
 				// What we need to do is hoist the temporaries outside the for (;;) {} block in case the header block
 				// declares the temporary.
 				auto &block_temporaries = get<SPIRBlock>(dominating_block).potential_declare_temporary;
-				block_temporaries.emplace_back(handler.result_id_to_type[var.first], var.first);
+				block_temporaries.emplace_back(res_type_id, temp_id);
 			}
 		}
 	}

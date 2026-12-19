@@ -223,17 +223,26 @@ public:
 
 	// Gets a bitmask for the decorations which are applied to ID.
 	// I.e. (1ull << DecorationFoo) | (1ull << DecorationBar)
-	const Bitset &get_decoration_bitset(ID id) const;
+	inline const Bitset &get_decoration_bitset(ID id) const
+	{
+		return ir.get_decoration_bitset(id);
+	}
 
 	// Returns whether the decoration has been applied to the ID.
-	bool has_decoration(ID id, Decoration decoration) const;
+	inline bool has_decoration(ID id, Decoration decoration) const
+	{
+		return ir.has_decoration(id, decoration);
+	}
 
 	// Gets the value for decorations which take arguments.
 	// If the decoration is a boolean (i.e. DecorationNonWritable),
 	// 1 will be returned.
 	// If decoration doesn't exist or decoration is not recognized,
 	// 0 will be returned.
-	uint32_t get_decoration(ID id, Decoration decoration) const;
+	inline uint32_t get_decoration(ID id, Decoration decoration) const
+	{
+		return ir.get_decoration(id, decoration);
+	}
 	const std::string &get_decoration_string(ID id, Decoration decoration) const;
 
 	// Removes the decoration for an ID.
@@ -771,7 +780,8 @@ protected:
 	void flush_all_aliased_variables();
 	void register_global_read_dependencies(const SPIRBlock &func, uint32_t id);
 	void register_global_read_dependencies(const SPIRFunction &func, uint32_t id);
-	std::unordered_set<uint32_t> invalid_expressions;
+	DenseIdSet invalid_expressions;
+	SmallVector<ID> scratch_expression_deps;
 
 	void update_name_cache(std::unordered_set<std::string> &cache, std::string &name);
 
@@ -972,10 +982,10 @@ protected:
 
 	bool get_common_basic_type(const SPIRType &type, SPIRType::BaseType &base_type);
 
-	std::unordered_set<uint32_t> forced_temporaries;
-	std::unordered_set<uint32_t> forwarded_temporaries;
-	std::unordered_set<uint32_t> suppressed_usage_tracking;
-	std::unordered_set<uint32_t> hoisted_temporaries;
+	DenseIdSet forced_temporaries;
+	DenseIdSet forwarded_temporaries;
+	DenseIdSet suppressed_usage_tracking;
+	DenseIdSet hoisted_temporaries;
 	std::unordered_set<uint32_t> forced_invariant_temporaries;
 
 	Bitset active_input_builtins;
@@ -1069,15 +1079,19 @@ protected:
 
 		SPIRFunction &entry;
 		std::unordered_map<uint32_t, std::unordered_set<uint32_t>> accessed_variables_to_block;
-		std::unordered_map<uint32_t, std::unordered_set<uint32_t>> accessed_temporaries_to_block;
-		std::unordered_map<uint32_t, uint32_t> result_id_to_type;
+		std::vector<uint32_t> temp_first_block;
+		SmallVector<uint32_t> multi_block_temporaries;
+		std::unordered_map<uint32_t, SmallVector<uint32_t, 4>> temp_multi_block_map;
+		std::vector<uint32_t> result_id_to_type;
 		std::unordered_map<uint32_t, std::unordered_set<uint32_t>> complete_write_variables_to_block;
 		std::unordered_map<uint32_t, std::unordered_set<uint32_t>> partial_write_variables_to_block;
-		std::unordered_set<uint32_t> access_chain_expressions;
+		DenseIdSet access_chain_expressions;
 		// Access chains used in multiple blocks mean hoisting all the variables used to construct the access chain as not all backends can use pointers.
 		// This is also relevant when forwarding opaque objects since we cannot lower these to temporaries.
-		std::unordered_map<uint32_t, std::unordered_set<uint32_t>> rvalue_forward_children;
+		std::vector<uint8_t> has_rvalue_forward_children;
+		std::unordered_map<uint32_t, SmallVector<uint32_t, 4>> rvalue_forward_children;
 		const SPIRBlock *current_block = nullptr;
+		void add_rvalue_forward_child(uint32_t parent_id, uint32_t child_id);
 	};
 
 	struct StaticExpressionAccessHandler : OpcodeHandler
@@ -1229,7 +1243,13 @@ protected:
 
 	void set_extended_decoration(uint32_t id, ExtendedDecorations decoration, uint32_t value = 0);
 	uint32_t get_extended_decoration(uint32_t id, ExtendedDecorations decoration) const;
-	bool has_extended_decoration(uint32_t id, ExtendedDecorations decoration) const;
+	inline bool has_extended_decoration(uint32_t id, ExtendedDecorations decoration) const
+	{
+		auto *m = ir.find_meta(id);
+		if (!m)
+			return false;
+		return m->decoration.extended.flags.get(decoration);
+	}
 	void unset_extended_decoration(uint32_t id, ExtendedDecorations decoration);
 
 	void set_extended_member_decoration(uint32_t type, uint32_t index, ExtendedDecorations decoration,
