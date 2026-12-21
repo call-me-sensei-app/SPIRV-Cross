@@ -300,10 +300,14 @@ static bool write_string_to_file(const char *path, const std::string &str)
 		return false;
 	}
 
-	if (!str.empty())
-		fwrite(str.data(), 1, str.size(), file);
-	fclose(file);
-	return true;
+	bool ok = true;
+	if (!str.empty() && fwrite(str.data(), 1, str.size(), file) != str.size())
+		ok = false;
+	if (fclose(file) != 0)
+		ok = false;
+	if (!ok)
+		fprintf(stderr, "Failed to write file: %s\n", path);
+	return ok;
 }
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -2146,7 +2150,10 @@ static int main_inner(int argc, char *argv[])
 		compiler.set_format(args.reflect);
 		auto json = compiler.compile();
 		if (args.output)
-			write_string_to_file(args.output, json);
+		{
+			if (!write_string_to_file(args.output, json))
+				return EXIT_FAILURE;
+		}
 		else
 			printf("%s", json.c_str());
 		return EXIT_SUCCESS;
@@ -2163,7 +2170,10 @@ static int main_inner(int argc, char *argv[])
 	}
 
 	if (args.output)
-		write_string_to_file(args.output, compiled_output);
+	{
+		if (!write_string_to_file(args.output, compiled_output))
+			return EXIT_FAILURE;
+	}
 	else
 		printf("%s", compiled_output.c_str());
 

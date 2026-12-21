@@ -3516,7 +3516,7 @@ Compiler::AnalyzeVariableScopeAccessHandler::AnalyzeVariableScopeAccessHandler(C
 void Compiler::AnalyzeVariableScopeAccessHandler::add_rvalue_forward_child(uint32_t parent_id, uint32_t child_id)
 {
 	if (parent_id >= has_rvalue_forward_children.size())
-		has_rvalue_forward_children.resize(parent_id + 1, 0);
+		has_rvalue_forward_children.resize(size_t(parent_id) + 1, 0);
 	has_rvalue_forward_children[parent_id] = 1;
 	auto &children = rvalue_forward_children[parent_id];
 	if (std::find(children.begin(), children.end(), child_id) == children.end())
@@ -3600,7 +3600,7 @@ void Compiler::AnalyzeVariableScopeAccessHandler::notify_variable_access(uint32_
 	else if (id_is_potential_temporary(id))
 	{
 		if (id >= temp_first_block.size())
-			temp_first_block.resize(id + 1, 0);
+			temp_first_block.resize(size_t(id) + 1, 0);
 		uint32_t &first = temp_first_block[id];
 		if (first == 0)
 			first = block;
@@ -3673,7 +3673,7 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 		}
 
 		if (result_id >= result_id_to_type.size())
-			result_id_to_type.resize(result_id + 1, 0);
+			result_id_to_type.resize(size_t(result_id) + 1, 0);
 		result_id_to_type[result_id] = result_type;
 
 	}

@@ -640,7 +640,17 @@ public:
 	StringStream(const StringStream &) = delete;
 	void operator=(const StringStream &) = delete;
 
-	template <typename T, typename std::enable_if<!std::is_floating_point<T>::value && std::is_integral<T>::value, int>::type = 0>
+	StringStream &operator<<(bool b)
+	{
+		char c = b ? '1' : '0';
+		append(&c, 1);
+		return *this;
+	}
+
+	template <typename T,
+	          typename std::enable_if<!std::is_floating_point<T>::value && std::is_integral<T>::value &&
+	                                      !std::is_same<T, bool>::value,
+	                                  int>::type = 0>
 	StringStream &operator<<(T t)
 	{
 		char buf[32];
@@ -792,7 +802,7 @@ class DenseIdSet
 public:
 	struct Iterator
 	{
-		uint32_t val;
+		uint64_t val;
 		bool operator==(const Iterator &other) const SPIRV_CROSS_NOEXCEPT
 		{
 			return val == other.val;
@@ -810,23 +820,30 @@ public:
 
 	inline Iterator find(uint32_t id) const SPIRV_CROSS_NOEXCEPT
 	{
-		return count(id) ? Iterator{ id } : end();
+		return count(id) ? Iterator{ uint64_t(id) } : end();
 	}
 
 	inline Iterator end() const SPIRV_CROSS_NOEXCEPT
 	{
-		return Iterator{ 0xffffffffu };
+		return Iterator{ ~uint64_t(0) };
 	}
 
 	inline std::pair<Iterator, bool> insert(uint32_t id)
 	{
 		if (id >= stamps.size())
-			stamps.resize(size_t(id) + 128, 0);
+		{
+			size_t nsz = size_t(id) + 1;
+			if (nsz == 0)
+				SPIRV_CROSS_THROW("SPIR-V ID overflow.");
+			if ((std::numeric_limits<size_t>::max)() - nsz >= 127)
+				nsz += 127;
+			stamps.resize(nsz, 0);
+		}
 		if (stamps[id] == gen)
-			return { Iterator{ id }, false };
+			return { Iterator{ uint64_t(id) }, false };
 		stamps[id] = gen;
 		elem_count++;
-		return { Iterator{ id }, true };
+		return { Iterator{ uint64_t(id) }, true };
 	}
 
 	inline size_t erase(uint32_t id) SPIRV_CROSS_NOEXCEPT
@@ -876,9 +893,15 @@ public:
 	{
 		if (id >= stamps.size())
 		{
-			size_t nsz = size_t(id) + 128;
-			stamps.resize(nsz, 0);
+			size_t nsz = size_t(id) + 1;
+			if (nsz == 0)
+				SPIRV_CROSS_THROW("SPIR-V ID overflow.");
+			if ((std::numeric_limits<size_t>::max)() - nsz >= 127)
+				nsz += 127;
+			values.reserve(nsz);
+			stamps.reserve(nsz);
 			values.resize(nsz);
+			stamps.resize(nsz, 0);
 		}
 		if (stamps[id] != gen)
 		{
@@ -914,74 +937,84 @@ public:
 	using const_iterator = typename std::deque<value_type>::const_iterator;
 
 	DenseStableIdMap() = default;
-
-	DenseStableIdMap(const DenseStableIdMap &other)
-	{
-		*this = other;
-	}
-
-	DenseStableIdMap &operator=(const DenseStableIdMap &other)
-	{
-		if (this != &other)
-		{
-			entries = other.entries;
-			ptrs.assign(other.ptrs.size(), nullptr);
-			for (auto &e : entries)
-			{
-				uint32_t idx = uint32_t(e.first);
-				if (idx >= ptrs.size())
-					ptrs.resize(size_t(idx) + 1, nullptr);
-				ptrs[idx] = &e.second;
-			}
-		}
-		return *this;
-	}
-
-	DenseStableIdMap(DenseStableIdMap &&other) SPIRV_CROSS_NOEXCEPT
-	    : entries(std::move(other.entries))
-	    , ptrs(std::move(other.ptrs))
-	{
-	}
-
-	DenseStableIdMap &operator=(DenseStableIdMap &&other) SPIRV_CROSS_NOEXCEPT
-	{
-		if (this != &other)
-		{
-			entries = std::move(other.entries);
-			ptrs = std::move(other.ptrs);
-		}
-		return *this;
-	}
+	DenseStableIdMap(const DenseStableIdMap &) = default;
+	DenseStableIdMap &operator=(const DenseStableIdMap &) = default;
+	DenseStableIdMap(DenseStableIdMap &&) SPIRV_CROSS_NOEXCEPT = default;
+	DenseStableIdMap &operator=(DenseStableIdMap &&) SPIRV_CROSS_NOEXCEPT = default;
 
 	inline void reserve_ids(size_t bound)
 	{
-		if (bound > ptrs.size())
-			ptrs.resize(bound, nullptr);
+		if (bound > indices.size())
+			indices.resize(bound, 0);
 	}
 
 	inline V *find_ptr(K id) SPIRV_CROSS_NOEXCEPT
 	{
 		uint32_t idx = uint32_t(id);
-		return idx < ptrs.size() ? ptrs[idx] : nullptr;
+		if (idx < indices.size() && indices[idx] != 0)
+			return &entries[indices[idx] - 1].second;
+		return nullptr;
 	}
 
 	inline const V *find_ptr(K id) const SPIRV_CROSS_NOEXCEPT
 	{
 		uint32_t idx = uint32_t(id);
-		return idx < ptrs.size() ? ptrs[idx] : nullptr;
+		if (idx < indices.size() && indices[idx] != 0)
+			return &entries[indices[idx] - 1].second;
+		return nullptr;
+	}
+
+	inline iterator find(K id) SPIRV_CROSS_NOEXCEPT
+	{
+		uint32_t idx = uint32_t(id);
+		if (idx < indices.size() && indices[idx] != 0)
+			return entries.begin() + ptrdiff_t(indices[idx] - 1);
+		return entries.end();
+	}
+
+	inline const_iterator find(K id) const SPIRV_CROSS_NOEXCEPT
+	{
+		uint32_t idx = uint32_t(id);
+		if (idx < indices.size() && indices[idx] != 0)
+			return entries.begin() + ptrdiff_t(indices[idx] - 1);
+		return entries.end();
+	}
+
+	inline size_t count(K id) const SPIRV_CROSS_NOEXCEPT
+	{
+		uint32_t idx = uint32_t(id);
+		return (idx < indices.size() && indices[idx] != 0) ? 1 : 0;
+	}
+
+	inline size_t size() const SPIRV_CROSS_NOEXCEPT
+	{
+		return entries.size();
+	}
+
+	inline bool empty() const SPIRV_CROSS_NOEXCEPT
+	{
+		return entries.empty();
 	}
 
 	inline V &operator[](K id)
 	{
 		uint32_t idx = uint32_t(id);
-		if (idx < ptrs.size() && ptrs[idx])
-			return *ptrs[idx];
-		if (idx >= ptrs.size())
-			ptrs.resize(size_t(idx) + 128, nullptr);
+		if (idx < indices.size() && indices[idx] != 0)
+			return entries[indices[idx] - 1].second;
+		if (idx >= indices.size())
+		{
+			size_t nsz = size_t(idx) + 1;
+			if (nsz == 0)
+				SPIRV_CROSS_THROW("SPIR-V ID overflow.");
+			if ((std::numeric_limits<size_t>::max)() - nsz >= 127)
+				nsz += 127;
+			indices.resize(nsz, 0);
+		}
+		if (entries.size() >= 0xffffffffu)
+			SPIRV_CROSS_THROW("DenseStableIdMap capacity exceeded.");
 		entries.emplace_back(id, V());
-		V *p = &entries.back().second;
-		ptrs[idx] = p;
-		return *p;
+		indices[idx] = uint32_t(entries.size());
+		return entries.back().second;
 	}
 
 	inline iterator begin() SPIRV_CROSS_NOEXCEPT { return entries.begin(); }
@@ -992,12 +1025,12 @@ public:
 	inline void clear() SPIRV_CROSS_NOEXCEPT
 	{
 		entries.clear();
-		ptrs.clear();
+		indices.clear();
 	}
 
 private:
 	std::deque<value_type> entries;
-	std::vector<V *> ptrs;
+	std::vector<uint32_t> indices;
 };
 
 } // namespace SPIRV_CROSS_NAMESPACE

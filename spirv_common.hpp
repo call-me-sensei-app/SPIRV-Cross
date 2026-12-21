@@ -77,18 +77,25 @@ inline size_t join_size_one(const char *s)
 	return strlen(s);
 }
 
+inline size_t join_size_one(bool)
+{
+	return 1;
+}
+
 inline size_t join_size_one(uint32_t)
 {
 	return 10;
 }
 
-template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+template <typename T,
+          typename std::enable_if<std::is_integral<T>::value && !std::is_same<T, bool>::value, int>::type = 0>
 inline size_t join_size_one(T)
 {
 	return 20;
 }
 
-template <typename T, typename std::enable_if<!std::is_integral<T>::value, int>::type = 0>
+template <typename T,
+          typename std::enable_if<!std::is_integral<T>::value && !std::is_floating_point<T>::value, int>::type = 0>
 inline size_t join_size_one(const T &)
 {
 	return 20;
@@ -120,6 +127,11 @@ inline void join_append_one(std::string &out, const char *s)
 	out.append(s, strlen(s));
 }
 
+inline void join_append_one(std::string &out, bool b)
+{
+	out.push_back(b ? '1' : '0');
+}
+
 inline void join_append_one(std::string &out, uint32_t u)
 {
 	char buf[16];
@@ -132,7 +144,8 @@ inline void join_append_one(std::string &out, uint32_t u)
 	out.append(p, size_t((buf + sizeof(buf)) - p));
 }
 
-template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+template <typename T,
+          typename std::enable_if<std::is_integral<T>::value && !std::is_same<T, bool>::value, int>::type = 0>
 inline void join_append_one(std::string &out, T t)
 {
 	char buf[32];
@@ -159,7 +172,8 @@ inline void join_append_one(std::string &out, T t)
 	out.append(p, size_t((buf + sizeof(buf)) - p));
 }
 
-template <typename T, typename std::enable_if<!std::is_integral<T>::value, int>::type = 0>
+template <typename T,
+          typename std::enable_if<!std::is_integral<T>::value && !std::is_floating_point<T>::value, int>::type = 0>
 inline void join_append_one(std::string &out, const T &t)
 {
 	out += std::to_string(t);
@@ -380,6 +394,7 @@ static inline std::string convert_to_string(int64_t value, const std::string &in
 // Allow implementations to set a convenient standard precision
 #ifndef SPIRV_CROSS_FLT_FMT
 #define SPIRV_CROSS_FLT_FMT "%.32g"
+#define SPIRV_CROSS_DEFAULT_FLT_FMT 1
 #endif
 
 // Disable sprintf and strcat warnings.

@@ -6241,9 +6241,9 @@ SmallVector<ConstantID> CompilerGLSL::get_composite_constant_ids(ConstantID cons
 		if (is_array(type) || type.basetype == SPIRType::Struct)
 			return constant->subconstants;
 		if (is_matrix(type))
-			return SmallVector<ConstantID>(constant->m.id);
+			return SmallVector<ConstantID>(std::begin(constant->m.id), std::end(constant->m.id));
 		if (is_vector(type))
-			return SmallVector<ConstantID>(constant->m.c[0].id);
+			return SmallVector<ConstantID>(std::begin(constant->m.c[0].id), std::end(constant->m.c[0].id));
 		SPIRV_CROSS_THROW("Unexpected scalar constant!");
 	}
 	if (!const_composite_insert_ids.count(const_id))
@@ -17698,7 +17698,7 @@ bool CompilerGLSL::type_can_zero_initialize(const SPIRType &type) const
 	if (!type.array.empty() && options.flatten_multidimensional_arrays)
 		return false;
 
-	for (auto &literal : type.array_size_literal)
+	for (bool literal : type.array_size_literal)
 		if (!literal)
 			return false;
 
@@ -21496,6 +21496,7 @@ std::string CompilerGLSL::format_float(float value) const
 	uint32_t bits = 0;
 	memcpy(&bits, &value, sizeof(bits));
 
+#ifdef SPIRV_CROSS_DEFAULT_FLT_FMT
 	// Fast paths for ubiquitous exact IEEE-754 float constants.
 	switch (bits)
 	{
@@ -21515,6 +21516,7 @@ std::string CompilerGLSL::format_float(float value) const
 	case 0x41000000u: return "8.0";
 	default: break;
 	}
+#endif
 
 	if (float_str_cache.empty())
 		float_str_cache.resize(256);
