@@ -7867,7 +7867,9 @@ void CompilerGLSL::emit_unary_op_cast(uint32_t result_type, uint32_t result_id, 
 	rhs.push_back(')');
 	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
 	bool is_forwarded = forward && !forced_temporaries.count(result_id);
-	if (is_forwarded)
+	if (is_forwarded && !type_str.empty() && !memchr(type_str.data(), ' ', type_str.size()) &&
+	    type_str[0] != '-' && type_str[0] != '+' && type_str[0] != '!' &&
+	    type_str[0] != '~' && type_str[0] != '&' && type_str[0] != '*')
 	{
 		e.cached_needs_enclose = 0;
 		e.cached_enclose_len = e.expression.size();
@@ -8106,7 +8108,8 @@ void CompilerGLSL::emit_unary_func_op(uint32_t result_type, uint32_t result_id, 
 	rhs.push_back(')');
 	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
 	bool is_forwarded = forward && !forced_temporaries.count(result_id);
-	if (is_forwarded)
+	if (is_forwarded && op_len > 0 && !memchr(op, ' ', op_len) &&
+	    op[0] != '-' && op[0] != '+' && op[0] != '!' && op[0] != '~' && op[0] != '&' && op[0] != '*')
 	{
 		e.cached_needs_enclose = 0;
 		e.cached_enclose_len = e.expression.size();
@@ -8145,7 +8148,8 @@ void CompilerGLSL::emit_binary_func_op(uint32_t result_type, uint32_t result_id,
 	rhs.push_back(')');
 	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
 	bool is_forwarded = forward && !forced_temporaries.count(result_id);
-	if (is_forwarded)
+	if (is_forwarded && op_len > 0 && !memchr(op, ' ', op_len) &&
+	    op[0] != '-' && op[0] != '+' && op[0] != '!' && op[0] != '~' && op[0] != '&' && op[0] != '*')
 	{
 		e.cached_needs_enclose = 0;
 		e.cached_enclose_len = e.expression.size();
@@ -8405,7 +8409,8 @@ void CompilerGLSL::emit_trinary_func_op(uint32_t result_type, uint32_t result_id
 	rhs.push_back(')');
 	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
 	bool is_forwarded = forward && !forced_temporaries.count(result_id);
-	if (is_forwarded)
+	if (is_forwarded && op_len > 0 && !memchr(op, ' ', op_len) &&
+	    op[0] != '-' && op[0] != '+' && op[0] != '!' && op[0] != '~' && op[0] != '&' && op[0] != '*')
 	{
 		e.cached_needs_enclose = 0;
 		e.cached_enclose_len = e.expression.size();
@@ -8424,6 +8429,27 @@ void CompilerGLSL::emit_quaternary_func_op(uint32_t result_type, uint32_t result
 	bool forward = should_forward(op0) && should_forward(op1) && should_forward(op2) && should_forward(op3);
 	size_t op_len = strlen(op);
 	string rhs;
+	if (!is_forcing_recompilation())
+	{
+		size_t est = op_len + 10;
+		if (const auto *e0 = maybe_get<SPIRExpression>(op0))
+			est += e0->expression.size();
+		else
+			est += 16;
+		if (const auto *e1 = maybe_get<SPIRExpression>(op1))
+			est += e1->expression.size();
+		else
+			est += 16;
+		if (const auto *e2 = maybe_get<SPIRExpression>(op2))
+			est += e2->expression.size();
+		else
+			est += 16;
+		if (const auto *e3 = maybe_get<SPIRExpression>(op3))
+			est += e3->expression.size();
+		else
+			est += 16;
+		rhs.reserve(est);
+	}
 	rhs.append(op, op_len);
 	rhs.push_back('(');
 	append_unpacked_expression(rhs, op0);
@@ -8436,7 +8462,8 @@ void CompilerGLSL::emit_quaternary_func_op(uint32_t result_type, uint32_t result
 	rhs.push_back(')');
 	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
 	bool is_forwarded = forward && !forced_temporaries.count(result_id);
-	if (is_forwarded)
+	if (is_forwarded && op_len > 0 && !memchr(op, ' ', op_len) &&
+	    op[0] != '-' && op[0] != '+' && op[0] != '!' && op[0] != '~' && op[0] != '&' && op[0] != '*')
 	{
 		e.cached_needs_enclose = 0;
 		e.cached_enclose_len = e.expression.size();

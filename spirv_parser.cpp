@@ -425,6 +425,8 @@ void Parser::parse(const Instruction &instruction)
 
 	case OpEntryPoint:
 	{
+		if (length < 3 || ops[1] >= ir.ids.size())
+			SPIRV_CROSS_THROW("ID out of range.");
 		auto itr =
 		    ir.entry_points.insert(make_pair(ops[1], SPIREntryPoint(ops[1], static_cast<ExecutionModel>(ops[0]),
 		                                                            extract_string(ir.spirv, instruction.offset + 2))));
@@ -527,15 +529,25 @@ void Parser::parse(const Instruction &instruction)
 
 	case OpName:
 	{
+		if (length < 2)
+			SPIRV_CROSS_THROW("Invalid OpName instruction.");
 		uint32_t id = ops[0];
+		if (id >= ir.ids.size())
+			SPIRV_CROSS_THROW("ID out of range.");
 		ir.set_name(id, extract_string(ir.spirv, instruction.offset + 1));
 		break;
 	}
 
 	case OpMemberName:
 	{
+		if (length < 3)
+			SPIRV_CROSS_THROW("Invalid OpMemberName instruction.");
 		uint32_t id = ops[0];
+		if (id >= ir.ids.size())
+			SPIRV_CROSS_THROW("ID out of range.");
 		uint32_t member = ops[1];
+		if (member > 16383u)
+			SPIRV_CROSS_THROW("Member index out of range.");
 		ir.set_member_name(id, member, extract_string(ir.spirv, instruction.offset + 2));
 		break;
 	}
@@ -549,7 +561,11 @@ void Parser::parse(const Instruction &instruction)
 
 	case OpGroupDecorate:
 	{
+		if (length < 1)
+			SPIRV_CROSS_THROW("Invalid OpGroupDecorate instruction.");
 		uint32_t group_id = ops[0];
+		if (group_id >= ir.ids.size())
+			SPIRV_CROSS_THROW("ID out of range.");
 		auto &decorations = ir.meta[group_id].decoration;
 		auto &flags = decorations.decoration_flags;
 
@@ -558,6 +574,8 @@ void Parser::parse(const Instruction &instruction)
 		for (uint32_t i = 1; i < length; i++)
 		{
 			uint32_t target = ops[i];
+			if (target >= ir.ids.size())
+				SPIRV_CROSS_THROW("ID out of range.");
 			flags.for_each_bit([&](uint32_t bit) {
 				auto decoration = static_cast<Decoration>(bit);
 
@@ -578,7 +596,11 @@ void Parser::parse(const Instruction &instruction)
 
 	case OpGroupMemberDecorate:
 	{
+		if (length < 1)
+			SPIRV_CROSS_THROW("Invalid OpGroupMemberDecorate instruction.");
 		uint32_t group_id = ops[0];
+		if (group_id >= ir.ids.size())
+			SPIRV_CROSS_THROW("ID out of range.");
 		auto &flags = ir.meta[group_id].decoration.decoration_flags;
 
 		// Copies decorations from one ID to another. Only copy decorations which are set in the group,
@@ -586,7 +608,11 @@ void Parser::parse(const Instruction &instruction)
 		for (uint32_t i = 1; i + 1 < length; i += 2)
 		{
 			uint32_t target = ops[i + 0];
+			if (target >= ir.ids.size())
+				SPIRV_CROSS_THROW("ID out of range.");
 			uint32_t index = ops[i + 1];
+			if (index > 16383u)
+				SPIRV_CROSS_THROW("Member index out of range.");
 			flags.for_each_bit([&](uint32_t bit) {
 				auto decoration = static_cast<Decoration>(bit);
 
@@ -605,7 +631,11 @@ void Parser::parse(const Instruction &instruction)
 	{
 		// OpDecorateId technically supports an array of arguments, but our only supported decorations are single uint,
 		// so merge decorate and decorate-id here.
+		if (length < 2)
+			SPIRV_CROSS_THROW("Invalid OpDecorate instruction.");
 		uint32_t id = ops[0];
+		if (id >= ir.ids.size())
+			SPIRV_CROSS_THROW("ID out of range.");
 
 		auto decoration = static_cast<Decoration>(ops[1]);
 		if (length >= 3)
@@ -634,7 +664,11 @@ void Parser::parse(const Instruction &instruction)
 
 	case OpDecorateStringGOOGLE:
 	{
+		if (length < 3)
+			SPIRV_CROSS_THROW("Invalid OpDecorateString instruction.");
 		uint32_t id = ops[0];
+		if (id >= ir.ids.size())
+			SPIRV_CROSS_THROW("ID out of range.");
 		auto decoration = static_cast<Decoration>(ops[1]);
 		ir.set_decoration_string(id, decoration, extract_string(ir.spirv, instruction.offset + 2));
 		break;
@@ -643,8 +677,14 @@ void Parser::parse(const Instruction &instruction)
 	case OpMemberDecorate:
 	case OpMemberDecorateIdEXT:
 	{
+		if (length < 3)
+			SPIRV_CROSS_THROW("Invalid OpMemberDecorate instruction.");
 		uint32_t id = ops[0];
+		if (id >= ir.ids.size())
+			SPIRV_CROSS_THROW("ID out of range.");
 		uint32_t member = ops[1];
+		if (member > 16383u)
+			SPIRV_CROSS_THROW("Member index out of range.");
 		auto decoration = static_cast<Decoration>(ops[2]);
 		if (length >= 4)
 			ir.set_member_decoration(id, member, decoration, ops[3]);
@@ -655,8 +695,14 @@ void Parser::parse(const Instruction &instruction)
 
 	case OpMemberDecorateStringGOOGLE:
 	{
+		if (length < 4)
+			SPIRV_CROSS_THROW("Invalid OpMemberDecorateString instruction.");
 		uint32_t id = ops[0];
+		if (id >= ir.ids.size())
+			SPIRV_CROSS_THROW("ID out of range.");
 		uint32_t member = ops[1];
+		if (member > 16383u)
+			SPIRV_CROSS_THROW("Member index out of range.");
 		auto decoration = static_cast<Decoration>(ops[2]);
 		ir.set_member_decoration_string(id, member, decoration, extract_string(ir.spirv, instruction.offset + 3));
 		break;
