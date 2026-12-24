@@ -1418,6 +1418,7 @@ protected:
 	uint32_t build_msl_interpolant_type(uint32_t type_id, bool is_noperspective);
 
 	bool suppress_missing_prototypes = false;
+	bool has_cooperative_matrix_type = false;
 	bool uses_cooperative_matrix = false;
 	bool suppress_incompatible_pointer_types_discard_qualifiers = false;
 	bool suppress_sometimes_unitialized = false;

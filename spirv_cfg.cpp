@@ -40,12 +40,22 @@ CFG::CFG(Compiler &compiler_, const SPIRFunction &func_)
 
 uint32_t CFG::find_common_dominator(uint32_t a, uint32_t b) const
 {
+	if (a == b)
+		return a;
+	uint32_t order_a = get_visit_order(a);
+	uint32_t order_b = get_visit_order(b);
 	while (a != b)
 	{
-		if (get_visit_order(a) < get_visit_order(b))
+		if (order_a < order_b)
+		{
 			a = get_immediate_dominator(a);
+			order_a = get_visit_order(a);
+		}
 		else
+		{
 			b = get_immediate_dominator(b);
+			order_b = get_visit_order(b);
+		}
 	}
 	return a;
 }
@@ -324,13 +334,30 @@ void CFG::add_virtual_dominance_branch(uint32_t from, uint32_t to)
 
 uint32_t CFG::find_loop_dominator(uint32_t block_id) const
 {
+	auto cached = loop_dominators.find(block_id);
+	if (cached != end(loop_dominators))
+		return cached->second;
+
+	SmallVector<uint32_t> path;
+	uint32_t result = SPIRBlock::NoDominator;
+
 	while (block_id != SPIRBlock::NoDominator)
 	{
+		auto hit = loop_dominators.find(block_id);
+		if (hit != end(loop_dominators))
+		{
+			result = hit->second;
+			break;
+		}
+
+		path.push_back(block_id);
+
 		auto itr = preceding_edges.find(block_id);
-		if (itr == end(preceding_edges))
-			return SPIRBlock::NoDominator;
-		if (itr->second.empty())
-			return SPIRBlock::NoDominator;
+		if (itr == end(preceding_edges) || itr->second.empty())
+		{
+			result = SPIRBlock::NoDominator;
+			break;
+		}
 
 		uint32_t pred_block_id = SPIRBlock::NoDominator;
 		bool ignore_loop_header = false;
@@ -365,11 +392,17 @@ uint32_t CFG::find_loop_dominator(uint32_t block_id) const
 		{
 			auto &block = compiler.get<SPIRBlock>(block_id);
 			if (block.merge == SPIRBlock::MergeLoop)
-				return block_id;
+			{
+				result = block_id;
+				break;
+			}
 		}
 	}
 
-	return block_id;
+	for (uint32_t visited : path)
+		loop_dominators[visited] = result;
+
+	return result;
 }
 
 bool CFG::node_terminates_control_flow_in_sub_graph(BlockID from, BlockID to) const

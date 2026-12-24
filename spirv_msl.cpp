@@ -1749,6 +1749,12 @@ string CompilerMSL::compile()
 	analyze_sampled_image_usage();
 	analyze_interlocked_resource_usage();
 	analyze_workgroup_variables();
+	has_cooperative_matrix_type = false;
+	ir.for_each_typed_id<SPIRType>([&](uint32_t, const SPIRType &type) {
+		if (type.op == OpTypeCooperativeMatrixKHR)
+			has_cooperative_matrix_type = true;
+	});
+
 	preprocess_op_codes();
 	build_implicit_builtins();
 
@@ -9934,7 +9940,7 @@ string CompilerMSL::constant_expression(const SPIRConstant &c, bool inside_block
 // Returns false if instruction is not a cooperative matrix op, so the caller can fall back.
 bool CompilerMSL::maybe_emit_cooperative_matrix_op(const Instruction &instruction)
 {
-	if (instruction.length < 3)
+	if (!has_cooperative_matrix_type || instruction.length < 3)
 		return false;
 
 	auto opcode = static_cast<Op>(instruction.op);
@@ -19983,13 +19989,16 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 	default:
 	{
 		// Any other operation producing a cooperative matrix is emulated by the backend.
-		bool has_result = false, has_result_type = false;
-		HasResultAndType(opcode, &has_result, &has_result_type);
-		if (has_result_type && length >= 1)
+		if (self.has_cooperative_matrix_type)
 		{
-			auto *type = self.maybe_get<SPIRType>(args[0]);
-			if (type && type->op == OpTypeCooperativeMatrixKHR)
-				uses_cooperative_matrix = true;
+			bool has_result = false, has_result_type = false;
+			HasResultAndType(opcode, &has_result, &has_result_type);
+			if (has_result_type && length >= 1)
+			{
+				auto *type = self.maybe_get<SPIRType>(args[0]);
+				if (type && type->op == OpTypeCooperativeMatrixKHR)
+					uses_cooperative_matrix = true;
+			}
 		}
 		break;
 	}

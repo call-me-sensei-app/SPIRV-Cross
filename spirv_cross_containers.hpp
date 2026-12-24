@@ -382,7 +382,8 @@ public:
 		}
 	}
 
-	void insert(T *itr, const T *insert_begin, const T *insert_end) SPIRV_CROSS_NOEXCEPT
+	template <typename U>
+	void insert(T *itr, const U *insert_begin, const U *insert_end) SPIRV_CROSS_NOEXCEPT
 	{
 		auto count = size_t(insert_end - insert_begin);
 		if (itr == this->end())

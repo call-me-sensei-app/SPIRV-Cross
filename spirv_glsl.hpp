@@ -784,6 +784,8 @@ protected:
 	bool expression_read_implies_multiple_reads(uint32_t id) const;
 	SPIRExpression &emit_op(uint32_t result_type, uint32_t result_id, const std::string &rhs, bool forward_rhs,
 	                        bool suppress_usage_tracking = false);
+	SPIRExpression &emit_op(uint32_t result_type, uint32_t result_id, std::string &&rhs, bool forward_rhs,
+	                        bool suppress_usage_tracking = false);
 	void emit_transposed_op(uint32_t result_type, uint32_t result_id, const std::string &rhs, bool forward_rhs);
 
 	void access_chain_internal_append_index(std::string &expr, uint32_t base, const SPIRType *type,
@@ -855,6 +857,10 @@ protected:
 	std::string to_unpacked_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_unpacked_row_major_matrix_expression(uint32_t id);
 	std::string to_enclosed_unpacked_expression(uint32_t id, bool register_expression_read = true);
+	void append_expression(std::string &out, uint32_t id, bool register_expression_read = true);
+	void append_enclosed_expression(std::string &out, uint32_t id, bool register_expression_read = true);
+	void append_unpacked_expression(std::string &out, uint32_t id, bool register_expression_read = true);
+	void append_enclosed_unpacked_expression(std::string &out, uint32_t id, bool register_expression_read = true);
 	std::string to_dereferenced_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_pointer_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_enclosed_pointer_expression(uint32_t id, bool register_expression_read = true);
@@ -1142,8 +1148,8 @@ protected:
 	struct FloatStrCacheEntry
 	{
 		uint32_t bits = 0;
-		bool valid = false;
-		std::string str;
+		uint8_t len = 0;
+		char buf[59];
 	};
 	mutable std::vector<FloatStrCacheEntry> float_str_cache;
 	std::string format_float(float value) const;

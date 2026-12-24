@@ -966,18 +966,18 @@ struct SPIRExpression : IVariant
 
 	// Temporaries which can remain forwarded as long as this variable is not modified.
 	// Only used for buffer pointers.
-	SmallVector<ID> buffer_pointer_dependees;
+	SmallVector<ID, 0> buffer_pointer_dependees;
 
 	// A list of expressions which this expression depends on.
 	SmallVector<ID> expression_dependencies;
 
 	// Similar as expression dependencies, but does not stop the tracking for force-temporary variables.
 	// We need to know the full chain from store back to any SSA variable.
-	SmallVector<ID> invariance_dependencies;
+	SmallVector<ID, 0> invariance_dependencies;
 
 	// By reading this expression, we implicitly read these expressions as well.
 	// Used by access chain Store and Load since we read multiple expressions in this case.
-	SmallVector<ID> implied_read_expressions;
+	SmallVector<ID, 2> implied_read_expressions;
 
 	// The expression was emitted at a certain scope. Lets us track when an expression read means multiple reads.
 	uint32_t emitted_loop_level = 0;
@@ -985,6 +985,9 @@ struct SPIRExpression : IVariant
 	// Cached needs_enclose_expression() state (-1 unknown, 0 false, 1 true) validated by string length.
 	mutable int8_t cached_needs_enclose = -1;
 	mutable size_t cached_enclose_len = 0;
+
+	// Epoch at which neither this expression nor any of its expression_dependencies were in invalid_expressions.
+	mutable uint64_t clean_invalid_epoch = 0;
 
 	SPIRV_CROSS_DECLARE_CLONE(SPIRExpression)
 };
@@ -1308,7 +1311,7 @@ struct SPIRAccessChain : IVariant
 
 	// By reading this expression, we implicitly read these expressions as well.
 	// Used by access chain Store and Load since we read multiple expressions in this case.
-	SmallVector<ID> implied_read_expressions;
+	SmallVector<ID, 2> implied_read_expressions;
 
 	SPIRV_CROSS_DECLARE_CLONE(SPIRAccessChain)
 };
@@ -1779,6 +1782,22 @@ struct ObjectPoolGroup
 	std::unique_ptr<ObjectPoolBase> pools[TypeCount];
 };
 
+namespace inner
+{
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold, noreturn))
+#elif defined(_MSC_VER)
+__declspec(noinline) __declspec(noreturn)
+#else
+[[noreturn]]
+#endif
+inline void
+throw_variant_error(const char *msg)
+{
+	SPIRV_CROSS_THROW(msg);
+}
+} // namespace inner
+
 class Variant
 {
 public:
@@ -1856,7 +1875,7 @@ public:
 		{
 			if (val)
 				group->pools[new_type]->deallocate_opaque(val);
-			SPIRV_CROSS_THROW("Overwriting a variant with new type.");
+			inner::throw_variant_error("Overwriting a variant with new type.");
 		}
 
 		holder = val;
@@ -1875,20 +1894,16 @@ public:
 	template <typename T>
 	T &get()
 	{
-		if (!holder)
-			SPIRV_CROSS_THROW("nullptr");
-		if (static_cast<Types>(T::type) != type)
-			SPIRV_CROSS_THROW("Bad cast");
+		if (!holder || static_cast<Types>(T::type) != type)
+			inner::throw_variant_error(!holder ? "nullptr" : "Bad cast");
 		return *static_cast<T *>(holder);
 	}
 
 	template <typename T>
 	const T &get() const
 	{
-		if (!holder)
-			SPIRV_CROSS_THROW("nullptr");
-		if (static_cast<Types>(T::type) != type)
-			SPIRV_CROSS_THROW("Bad cast");
+		if (!holder || static_cast<Types>(T::type) != type)
+			inner::throw_variant_error(!holder ? "nullptr" : "Bad cast");
 		return *static_cast<const T *>(holder);
 	}
 

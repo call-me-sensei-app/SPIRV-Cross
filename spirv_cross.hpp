@@ -781,7 +781,13 @@ protected:
 	void register_global_read_dependencies(const SPIRBlock &func, uint32_t id);
 	void register_global_read_dependencies(const SPIRFunction &func, uint32_t id);
 	DenseIdSet invalid_expressions;
-	SmallVector<ID> scratch_expression_deps;
+	uint64_t invalid_expressions_epoch = 0;
+	inline void invalidate_expression(uint32_t expr)
+	{
+		if (invalid_expressions.insert(expr).second)
+			invalid_expressions_epoch++;
+	}
+	SmallVector<uint32_t> scratch_expression_deps;
 
 	void update_name_cache(std::unordered_set<std::string> &cache, std::string &name);
 
@@ -812,7 +818,9 @@ protected:
 	bool block_is_loop_candidate(const SPIRBlock &block, SPIRBlock::Method method) const;
 
 	bool types_are_logically_equivalent(const SPIRType &a, const SPIRType &b) const;
+	void merge_expression_dependencies(SmallVector<ID> &e_deps, const SmallVector<ID> &s_deps, ID src_id);
 	void inherit_expression_dependencies(uint32_t dst, uint32_t source);
+	void inherit_expression_dependencies(uint32_t dst, uint32_t src0, uint32_t src1);
 	void add_implied_read_expression(SPIRExpression &e, uint32_t source);
 	void add_implied_read_expression(SPIRAccessChain &e, uint32_t source);
 	void add_active_interface_variable(uint32_t var_id);

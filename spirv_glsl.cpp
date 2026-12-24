@@ -361,6 +361,7 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 
 	// Clear invalid expression tracking.
 	invalid_expressions.clear();
+	invalid_expressions_epoch = 0;
 	composite_insert_overwritten.clear();
 	current_function = nullptr;
 
@@ -5755,13 +5756,24 @@ string CompilerGLSL::to_enclosed_expression(uint32_t id, bool register_expressio
 		auto &e = get<SPIRExpression>(id);
 		if (!e.base_expression && !e.need_transpose && (flattened_structs.empty() || !flattened_structs.count(id)))
 		{
-			if (!invalid_expressions.empty())
+			if (!invalid_expressions.empty() && e.clean_invalid_epoch != invalid_expressions_epoch)
 			{
+				bool any_invalid = false;
 				if (invalid_expressions.count(id))
+				{
 					handle_invalid_expression(id);
+					any_invalid = true;
+				}
 				for (uint32_t dep : e.expression_dependencies)
+				{
 					if (invalid_expressions.count(dep))
+					{
 						handle_invalid_expression(dep);
+						any_invalid = true;
+					}
+				}
+				if (!any_invalid)
+					e.clean_invalid_epoch = invalid_expressions_epoch;
 			}
 			if (register_expression_read)
 				track_expression_read(id);
@@ -5795,28 +5807,173 @@ string CompilerGLSL::to_unpacked_expression(uint32_t id, bool register_expressio
 	// If we need to transpose, it will also take care of unpacking rules.
 	auto *e = maybe_get<SPIRExpression>(id);
 	bool need_transpose = e && e->need_transpose;
-	bool is_remapped = has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID);
-	bool is_packed = has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked);
-
-	if (!need_transpose && (is_remapped || is_packed))
+	if (!need_transpose)
 	{
-		return unpack_expression_type(to_expression(id, register_expression_read),
-		                              get_pointee_type(expression_type_id(id)),
-		                              get_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID),
-		                              has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked), false);
+		const Meta *m = ir.find_meta(id);
+		if (m)
+		{
+			bool is_remapped = m->decoration.extended.flags.get(SPIRVCrossDecorationPhysicalTypeID);
+			bool is_packed = m->decoration.extended.flags.get(SPIRVCrossDecorationPhysicalTypePacked);
+			if (is_remapped || is_packed)
+			{
+				return unpack_expression_type(to_expression(id, register_expression_read),
+				                              get_pointee_type(expression_type_id(id)),
+				                              get_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID),
+				                              is_packed, false);
+			}
+		}
 	}
-	else
-		return to_expression(id, register_expression_read);
+	return to_expression(id, register_expression_read);
 }
 
 string CompilerGLSL::to_enclosed_unpacked_expression(uint32_t id, bool register_expression_read)
 {
-	if (!has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID) &&
-	    !has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked))
+	const Meta *m = ir.find_meta(id);
+	if (!m || (!m->decoration.extended.flags.get(SPIRVCrossDecorationPhysicalTypeID) &&
+	           !m->decoration.extended.flags.get(SPIRVCrossDecorationPhysicalTypePacked)))
 	{
 		return to_enclosed_expression(id, register_expression_read);
 	}
 	return enclose_expression(to_unpacked_expression(id, register_expression_read));
+}
+
+void CompilerGLSL::append_expression(string &out, uint32_t id, bool register_expression_read)
+{
+	if (id < ir.ids.size() && ir.ids[id].get_type() == TypeExpression)
+	{
+		auto &e = get<SPIRExpression>(id);
+		if (!e.base_expression && !e.need_transpose && (flattened_structs.empty() || !flattened_structs.count(id)))
+		{
+			if (!invalid_expressions.empty() && e.clean_invalid_epoch != invalid_expressions_epoch)
+			{
+				bool any_invalid = false;
+				if (invalid_expressions.count(id))
+				{
+					handle_invalid_expression(id);
+					any_invalid = true;
+				}
+				for (uint32_t dep : e.expression_dependencies)
+				{
+					if (invalid_expressions.count(dep))
+					{
+						handle_invalid_expression(dep);
+						any_invalid = true;
+					}
+				}
+				if (!any_invalid)
+					e.clean_invalid_epoch = invalid_expressions_epoch;
+			}
+			if (register_expression_read)
+				track_expression_read(id);
+			if (is_forcing_recompilation())
+				out.push_back('_');
+			else
+				out.append(e.expression.data(), e.expression.size());
+			return;
+		}
+	}
+	auto s = to_expression(id, register_expression_read);
+	out.append(s.data(), s.size());
+}
+
+void CompilerGLSL::append_enclosed_expression(string &out, uint32_t id, bool register_expression_read)
+{
+	if (id < ir.ids.size() && ir.ids[id].get_type() == TypeExpression)
+	{
+		auto &e = get<SPIRExpression>(id);
+		if (!e.base_expression && !e.need_transpose && (flattened_structs.empty() || !flattened_structs.count(id)))
+		{
+			if (!invalid_expressions.empty() && e.clean_invalid_epoch != invalid_expressions_epoch)
+			{
+				bool any_invalid = false;
+				if (invalid_expressions.count(id))
+				{
+					handle_invalid_expression(id);
+					any_invalid = true;
+				}
+				for (uint32_t dep : e.expression_dependencies)
+				{
+					if (invalid_expressions.count(dep))
+					{
+						handle_invalid_expression(dep);
+						any_invalid = true;
+					}
+				}
+				if (!any_invalid)
+					e.clean_invalid_epoch = invalid_expressions_epoch;
+			}
+			if (register_expression_read)
+				track_expression_read(id);
+			if (is_forcing_recompilation())
+			{
+				out.push_back('_');
+				return;
+			}
+			size_t len = e.expression.size();
+			if (e.cached_needs_enclose < 0 || e.cached_enclose_len != len)
+			{
+				e.cached_needs_enclose = needs_enclose_expression(e.expression) ? 1 : 0;
+				e.cached_enclose_len = len;
+			}
+			if (e.cached_needs_enclose)
+			{
+				out.push_back('(');
+				out.append(e.expression.data(), len);
+				out.push_back(')');
+			}
+			else
+			{
+				out.append(e.expression.data(), len);
+			}
+			return;
+		}
+	}
+	auto s = to_expression(id, register_expression_read);
+	if (needs_enclose_expression(s))
+	{
+		out.push_back('(');
+		out.append(s.data(), s.size());
+		out.push_back(')');
+	}
+	else
+	{
+		out.append(s.data(), s.size());
+	}
+}
+
+void CompilerGLSL::append_unpacked_expression(string &out, uint32_t id, bool register_expression_read)
+{
+	const Meta *m = ir.find_meta(id);
+	if (!m || (!m->decoration.extended.flags.get(SPIRVCrossDecorationPhysicalTypeID) &&
+	           !m->decoration.extended.flags.get(SPIRVCrossDecorationPhysicalTypePacked)))
+	{
+		append_expression(out, id, register_expression_read);
+		return;
+	}
+	auto s = to_unpacked_expression(id, register_expression_read);
+	out.append(s.data(), s.size());
+}
+
+void CompilerGLSL::append_enclosed_unpacked_expression(string &out, uint32_t id, bool register_expression_read)
+{
+	const Meta *m = ir.find_meta(id);
+	if (!m || (!m->decoration.extended.flags.get(SPIRVCrossDecorationPhysicalTypeID) &&
+	           !m->decoration.extended.flags.get(SPIRVCrossDecorationPhysicalTypePacked)))
+	{
+		append_enclosed_expression(out, id, register_expression_read);
+		return;
+	}
+	auto s = to_unpacked_expression(id, register_expression_read);
+	if (needs_enclose_expression(s))
+	{
+		out.push_back('(');
+		out.append(s.data(), s.size());
+		out.push_back(')');
+	}
+	else
+	{
+		out.append(s.data(), s.size());
+	}
 }
 
 string CompilerGLSL::to_dereferenced_expression(uint32_t id, bool register_expression_read)
@@ -6081,15 +6238,32 @@ string CompilerGLSL::to_expression(uint32_t id, bool register_expression_read)
 {
 	if (!invalid_expressions.empty())
 	{
-		if (invalid_expressions.count(id))
-			handle_invalid_expression(id);
-
 		if (ir.ids[id].get_type() == TypeExpression)
 		{
 			auto &expr = get<SPIRExpression>(id);
-			for (uint32_t dep : expr.expression_dependencies)
-				if (invalid_expressions.count(dep))
-					handle_invalid_expression(dep);
+			if (expr.clean_invalid_epoch != invalid_expressions_epoch)
+			{
+				bool any_invalid = false;
+				if (invalid_expressions.count(id))
+				{
+					handle_invalid_expression(id);
+					any_invalid = true;
+				}
+				for (uint32_t dep : expr.expression_dependencies)
+				{
+					if (invalid_expressions.count(dep))
+					{
+						handle_invalid_expression(dep);
+						any_invalid = true;
+					}
+				}
+				if (!any_invalid)
+					expr.clean_invalid_epoch = invalid_expressions_epoch;
+			}
+		}
+		else if (invalid_expressions.count(id))
+		{
+			handle_invalid_expression(id);
 		}
 	}
 
@@ -7586,6 +7760,27 @@ SPIRExpression &CompilerGLSL::emit_op(uint32_t result_type, uint32_t result_id, 
 	}
 }
 
+SPIRExpression &CompilerGLSL::emit_op(uint32_t result_type, uint32_t result_id, string &&rhs, bool forwarding,
+                                      bool suppress_usage_tracking)
+{
+	if (forwarding && (forced_temporaries.find(result_id) == end(forced_temporaries)))
+	{
+		forwarded_temporaries.insert(result_id);
+		if (suppress_usage_tracking)
+			suppressed_usage_tracking.insert(result_id);
+
+		return set<SPIRExpression>(result_id, std::move(rhs), result_type, true);
+	}
+	else
+	{
+		statement(declare_temporary(result_type, result_id), rhs, ";");
+		auto &e = set<SPIRExpression>(result_id, to_name(result_id), result_type, true);
+		e.cached_needs_enclose = 0;
+		e.cached_enclose_len = e.expression.size();
+		return e;
+	}
+}
+
 void CompilerGLSL::emit_transposed_op(uint32_t result_type, uint32_t result_id, const string &rhs, bool forwarding)
 {
 	if (forwarding && (forced_temporaries.find(result_id) == end(forced_temporaries)))
@@ -7625,26 +7820,60 @@ void CompilerGLSL::emit_transposed_op(uint32_t result_type, uint32_t result_id, 
 void CompilerGLSL::emit_unary_op(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op)
 {
 	bool forward = should_forward(op0);
-	auto &e = emit_op(result_type, result_id, join(op, to_enclosed_unpacked_expression(op0)), forward);
-	if (forward && !forced_temporaries.count(result_id))
+	size_t op_len = strlen(op);
+	string rhs;
+	if (!is_forcing_recompilation())
+	{
+		size_t est = op_len + 4;
+		if (const auto *e0 = maybe_get<SPIRExpression>(op0))
+			est += e0->expression.size();
+		else
+			est += 16;
+		rhs.reserve(est);
+	}
+	rhs.append(op, op_len);
+	append_enclosed_unpacked_expression(rhs, op0);
+	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
+	bool is_forwarded = forward && !forced_temporaries.count(result_id);
+	if (is_forwarded)
 	{
 		e.cached_needs_enclose = 1;
 		e.cached_enclose_len = e.expression.size();
 	}
-	inherit_expression_dependencies(result_id, op0);
+	if (is_forwarded || is_position_invariant())
+		inherit_expression_dependencies(result_id, op0);
 }
 
 void CompilerGLSL::emit_unary_op_cast(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op)
 {
 	auto &type = get<SPIRType>(result_type);
 	bool forward = should_forward(op0);
-	auto &e = emit_op(result_type, result_id, join(type_to_glsl(type), "(", op, to_enclosed_unpacked_expression(op0), ")"), forward);
-	if (forward && !forced_temporaries.count(result_id))
+	auto type_str = type_to_glsl(type);
+	size_t op_len = strlen(op);
+	string rhs;
+	if (!is_forcing_recompilation())
+	{
+		size_t est = type_str.size() + op_len + 6;
+		if (const auto *e0 = maybe_get<SPIRExpression>(op0))
+			est += e0->expression.size();
+		else
+			est += 16;
+		rhs.reserve(est);
+	}
+	rhs.append(type_str.data(), type_str.size());
+	rhs.push_back('(');
+	rhs.append(op, op_len);
+	append_enclosed_unpacked_expression(rhs, op0);
+	rhs.push_back(')');
+	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
+	bool is_forwarded = forward && !forced_temporaries.count(result_id);
+	if (is_forwarded)
 	{
 		e.cached_needs_enclose = 0;
 		e.cached_enclose_len = e.expression.size();
 	}
-	inherit_expression_dependencies(result_id, op0);
+	if (is_forwarded || is_position_invariant())
+		inherit_expression_dependencies(result_id, op0);
 }
 
 void CompilerGLSL::emit_mesh_tasks(SPIRBlock &block)
@@ -7663,16 +7892,37 @@ void CompilerGLSL::emit_binary_op(uint32_t result_type, uint32_t result_id, uint
 	                               type_is_floating_point(get<SPIRType>(result_type));
 	bool forward = should_forward(op0) && should_forward(op1) && !force_temporary_precise;
 
-	auto &e = emit_op(result_type, result_id,
-	                  join(to_enclosed_unpacked_expression(op0), " ", op, " ", to_enclosed_unpacked_expression(op1)), forward);
-	if (forward && !forced_temporaries.count(result_id))
+	size_t op_len = strlen(op);
+	string rhs;
+	if (!is_forcing_recompilation())
+	{
+		size_t est = op_len + 8;
+		if (const auto *e0 = maybe_get<SPIRExpression>(op0))
+			est += e0->expression.size();
+		else
+			est += 16;
+		if (const auto *e1 = maybe_get<SPIRExpression>(op1))
+			est += e1->expression.size();
+		else
+			est += 16;
+		rhs.reserve(est);
+	}
+	append_enclosed_unpacked_expression(rhs, op0);
+	rhs.push_back(' ');
+	rhs.append(op, op_len);
+	rhs.push_back(' ');
+	append_enclosed_unpacked_expression(rhs, op1);
+
+	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
+	bool is_forwarded = forward && !forced_temporaries.count(result_id);
+	if (is_forwarded)
 	{
 		e.cached_needs_enclose = 1;
 		e.cached_enclose_len = e.expression.size();
 	}
 
-	inherit_expression_dependencies(result_id, op0);
-	inherit_expression_dependencies(result_id, op1);
+	if (is_forwarded || is_position_invariant())
+		inherit_expression_dependencies(result_id, op0, op1);
 }
 
 void CompilerGLSL::emit_unrolled_unary_op(uint32_t result_type, uint32_t result_id, uint32_t operand, const char *op)
@@ -7832,21 +8082,37 @@ void CompilerGLSL::emit_binary_op_cast(uint32_t result_type, uint32_t result_id,
 		expr = std::move(bitop);
 	}
 
-	emit_op(result_type, result_id, expr, should_forward(op0) && should_forward(op1));
-	inherit_expression_dependencies(result_id, op0);
-	inherit_expression_dependencies(result_id, op1);
+	emit_op(result_type, result_id, std::move(expr), should_forward(op0) && should_forward(op1));
+	inherit_expression_dependencies(result_id, op0, op1);
 }
 
 void CompilerGLSL::emit_unary_func_op(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op)
 {
 	bool forward = should_forward(op0);
-	auto &e = emit_op(result_type, result_id, join(op, "(", to_unpacked_expression(op0), ")"), forward);
-	if (forward && !forced_temporaries.count(result_id))
+	size_t op_len = strlen(op);
+	string rhs;
+	if (!is_forcing_recompilation())
+	{
+		size_t est = op_len + 4;
+		if (const auto *e0 = maybe_get<SPIRExpression>(op0))
+			est += e0->expression.size();
+		else
+			est += 16;
+		rhs.reserve(est);
+	}
+	rhs.append(op, op_len);
+	rhs.push_back('(');
+	append_unpacked_expression(rhs, op0);
+	rhs.push_back(')');
+	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
+	bool is_forwarded = forward && !forced_temporaries.count(result_id);
+	if (is_forwarded)
 	{
 		e.cached_needs_enclose = 0;
 		e.cached_enclose_len = e.expression.size();
 	}
-	inherit_expression_dependencies(result_id, op0);
+	if (is_forwarded || is_position_invariant())
+		inherit_expression_dependencies(result_id, op0);
 }
 
 void CompilerGLSL::emit_binary_func_op(uint32_t result_type, uint32_t result_id, uint32_t op0, uint32_t op1,
@@ -7856,15 +8122,36 @@ void CompilerGLSL::emit_binary_func_op(uint32_t result_type, uint32_t result_id,
 	const auto &type = get_type(result_type);
 	bool must_forward = type_is_opaque_value(type);
 	bool forward = must_forward || (should_forward(op0) && should_forward(op1));
-	auto &e = emit_op(result_type, result_id, join(op, "(", to_unpacked_expression(op0), ", ", to_unpacked_expression(op1), ")"),
-	                  forward);
-	if (forward && !forced_temporaries.count(result_id))
+	size_t op_len = strlen(op);
+	string rhs;
+	if (!is_forcing_recompilation())
+	{
+		size_t est = op_len + 6;
+		if (const auto *e0 = maybe_get<SPIRExpression>(op0))
+			est += e0->expression.size();
+		else
+			est += 16;
+		if (const auto *e1 = maybe_get<SPIRExpression>(op1))
+			est += e1->expression.size();
+		else
+			est += 16;
+		rhs.reserve(est);
+	}
+	rhs.append(op, op_len);
+	rhs.push_back('(');
+	append_unpacked_expression(rhs, op0);
+	rhs.append(", ", 2);
+	append_unpacked_expression(rhs, op1);
+	rhs.push_back(')');
+	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
+	bool is_forwarded = forward && !forced_temporaries.count(result_id);
+	if (is_forwarded)
 	{
 		e.cached_needs_enclose = 0;
 		e.cached_enclose_len = e.expression.size();
 	}
-	inherit_expression_dependencies(result_id, op0);
-	inherit_expression_dependencies(result_id, op1);
+	if (is_forwarded || is_position_invariant())
+		inherit_expression_dependencies(result_id, op0, op1);
 }
 
 void CompilerGLSL::emit_atomic_func_op(uint32_t result_type, uint32_t result_id, uint32_t op0, uint32_t op1,
@@ -8089,39 +8376,77 @@ void CompilerGLSL::emit_trinary_func_op(uint32_t result_type, uint32_t result_id
                                         uint32_t op2, const char *op)
 {
 	bool forward = should_forward(op0) && should_forward(op1) && should_forward(op2);
-	auto &e = emit_op(result_type, result_id,
-	                  join(op, "(", to_unpacked_expression(op0), ", ", to_unpacked_expression(op1), ", ",
-	                       to_unpacked_expression(op2), ")"),
-	                  forward);
-	if (forward && !forced_temporaries.count(result_id))
+	size_t op_len = strlen(op);
+	string rhs;
+	if (!is_forcing_recompilation())
+	{
+		size_t est = op_len + 8;
+		if (const auto *e0 = maybe_get<SPIRExpression>(op0))
+			est += e0->expression.size();
+		else
+			est += 16;
+		if (const auto *e1 = maybe_get<SPIRExpression>(op1))
+			est += e1->expression.size();
+		else
+			est += 16;
+		if (const auto *e2 = maybe_get<SPIRExpression>(op2))
+			est += e2->expression.size();
+		else
+			est += 16;
+		rhs.reserve(est);
+	}
+	rhs.append(op, op_len);
+	rhs.push_back('(');
+	append_unpacked_expression(rhs, op0);
+	rhs.append(", ", 2);
+	append_unpacked_expression(rhs, op1);
+	rhs.append(", ", 2);
+	append_unpacked_expression(rhs, op2);
+	rhs.push_back(')');
+	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
+	bool is_forwarded = forward && !forced_temporaries.count(result_id);
+	if (is_forwarded)
 	{
 		e.cached_needs_enclose = 0;
 		e.cached_enclose_len = e.expression.size();
 	}
 
-	inherit_expression_dependencies(result_id, op0);
-	inherit_expression_dependencies(result_id, op1);
-	inherit_expression_dependencies(result_id, op2);
+	if (is_forwarded || is_position_invariant())
+	{
+		inherit_expression_dependencies(result_id, op0, op1);
+		inherit_expression_dependencies(result_id, op2);
+	}
 }
 
 void CompilerGLSL::emit_quaternary_func_op(uint32_t result_type, uint32_t result_id, uint32_t op0, uint32_t op1,
                                            uint32_t op2, uint32_t op3, const char *op)
 {
 	bool forward = should_forward(op0) && should_forward(op1) && should_forward(op2) && should_forward(op3);
-	auto &e = emit_op(result_type, result_id,
-	                  join(op, "(", to_unpacked_expression(op0), ", ", to_unpacked_expression(op1), ", ",
-	                       to_unpacked_expression(op2), ", ", to_unpacked_expression(op3), ")"),
-	                  forward);
-	if (forward && !forced_temporaries.count(result_id))
+	size_t op_len = strlen(op);
+	string rhs;
+	rhs.append(op, op_len);
+	rhs.push_back('(');
+	append_unpacked_expression(rhs, op0);
+	rhs.append(", ", 2);
+	append_unpacked_expression(rhs, op1);
+	rhs.append(", ", 2);
+	append_unpacked_expression(rhs, op2);
+	rhs.append(", ", 2);
+	append_unpacked_expression(rhs, op3);
+	rhs.push_back(')');
+	auto &e = emit_op(result_type, result_id, std::move(rhs), forward);
+	bool is_forwarded = forward && !forced_temporaries.count(result_id);
+	if (is_forwarded)
 	{
 		e.cached_needs_enclose = 0;
 		e.cached_enclose_len = e.expression.size();
 	}
 
-	inherit_expression_dependencies(result_id, op0);
-	inherit_expression_dependencies(result_id, op1);
-	inherit_expression_dependencies(result_id, op2);
-	inherit_expression_dependencies(result_id, op3);
+	if (is_forwarded || is_position_invariant())
+	{
+		inherit_expression_dependencies(result_id, op0, op1);
+		inherit_expression_dependencies(result_id, op2, op3);
+	}
 }
 
 void CompilerGLSL::emit_bitfield_insert_op(uint32_t result_type, uint32_t result_id, uint32_t op0, uint32_t op1,
@@ -9410,10 +9735,10 @@ void CompilerGLSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop,
 	if (is_legacy() && is_unsigned_glsl_opcode(op))
 		SPIRV_CROSS_THROW("Unsigned integers are not supported on legacy GLSL targets.");
 
-	// If we need to do implicit bitcasts, make sure we do it with the correct type.
-	uint32_t integer_width = get_integer_width_for_glsl_instruction(op, args, length);
-	auto int_type = to_signed_basetype(integer_width);
-	auto uint_type = to_unsigned_basetype(integer_width);
+	// Lazily compute signed/unsigned integer base types only for integer GLSL opcodes.
+	auto orig_op = op;
+	auto get_int_type = [&]() { return to_signed_basetype(get_integer_width_for_glsl_instruction(orig_op, args, length)); };
+	auto get_uint_type = [&]() { return to_unsigned_basetype(get_integer_width_for_glsl_instruction(orig_op, args, length)); };
 
 	op = get_remapped_glsl_op(op);
 
@@ -9465,14 +9790,20 @@ void CompilerGLSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop,
 		break;
 
 	case GLSLstd450SAbs:
+	{
+		auto int_type = get_int_type();
 		emit_unary_func_op_cast(result_type, id, args[0], "abs", int_type, int_type);
 		break;
+	}
 	case GLSLstd450FAbs:
 		emit_unary_func_op(result_type, id, args[0], "abs");
 		break;
 	case GLSLstd450SSign:
+	{
+		auto int_type = get_int_type();
 		emit_unary_func_op_cast(result_type, id, args[0], "sign", int_type, int_type);
 		break;
+	}
 	case GLSLstd450FSign:
 		emit_unary_func_op(result_type, id, args[0], "sign");
 		break;
@@ -9551,11 +9882,11 @@ void CompilerGLSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop,
 
 	// Minmax
 	case GLSLstd450UMin:
-		emit_binary_func_op_cast(result_type, id, args[0], args[1], "min", uint_type, false);
+		emit_binary_func_op_cast(result_type, id, args[0], args[1], "min", get_uint_type(), false);
 		break;
 
 	case GLSLstd450SMin:
-		emit_binary_func_op_cast(result_type, id, args[0], args[1], "min", int_type, false);
+		emit_binary_func_op_cast(result_type, id, args[0], args[1], "min", get_int_type(), false);
 		break;
 
 	case GLSLstd450FMin:
@@ -9567,11 +9898,11 @@ void CompilerGLSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop,
 		break;
 
 	case GLSLstd450UMax:
-		emit_binary_func_op_cast(result_type, id, args[0], args[1], "max", uint_type, false);
+		emit_binary_func_op_cast(result_type, id, args[0], args[1], "max", get_uint_type(), false);
 		break;
 
 	case GLSLstd450SMax:
-		emit_binary_func_op_cast(result_type, id, args[0], args[1], "max", int_type, false);
+		emit_binary_func_op_cast(result_type, id, args[0], args[1], "max", get_int_type(), false);
 		break;
 
 	case GLSLstd450FClamp:
@@ -9579,11 +9910,11 @@ void CompilerGLSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop,
 		break;
 
 	case GLSLstd450UClamp:
-		emit_trinary_func_op_cast(result_type, id, args[0], args[1], args[2], "clamp", uint_type);
+		emit_trinary_func_op_cast(result_type, id, args[0], args[1], args[2], "clamp", get_uint_type());
 		break;
 
 	case GLSLstd450SClamp:
-		emit_trinary_func_op_cast(result_type, id, args[0], args[1], args[2], "clamp", int_type);
+		emit_trinary_func_op_cast(result_type, id, args[0], args[1], args[2], "clamp", get_int_type());
 		break;
 
 	// Trig
@@ -9893,17 +10224,23 @@ void CompilerGLSL::emit_glsl_op(uint32_t result_type, uint32_t id, uint32_t eop,
 	// Bit-fiddling
 	case GLSLstd450FindILsb:
 		// findLSB always returns int.
-		emit_unary_func_op_cast(result_type, id, args[0], "findLSB", expression_type(args[0]).basetype, int_type);
+		emit_unary_func_op_cast(result_type, id, args[0], "findLSB", expression_type(args[0]).basetype, get_int_type());
 		break;
 
 	case GLSLstd450FindSMsb:
+	{
+		auto int_type = get_int_type();
 		emit_unary_func_op_cast(result_type, id, args[0], "findMSB", int_type, int_type);
 		break;
+	}
 
 	case GLSLstd450FindUMsb:
-		emit_unary_func_op_cast(result_type, id, args[0], "findMSB", uint_type,
-		                        int_type); // findMSB always returns int.
+	{
+		uint32_t w = get_integer_width_for_glsl_instruction(orig_op, args, length);
+		emit_unary_func_op_cast(result_type, id, args[0], "findMSB", to_unsigned_basetype(w),
+		                        to_signed_basetype(w)); // findMSB always returns int.
 		break;
+	}
 
 	// Multisampled varying
 	case GLSLstd450InterpolateAtCentroid:
@@ -12452,43 +12789,58 @@ bool CompilerGLSL::should_dereference_caller_param(uint32_t id)
 
 bool CompilerGLSL::should_forward(uint32_t id) const
 {
-	// If id is a variable we will try to forward it regardless of force_temporary check below
-	// This is important because otherwise we'll get local sampler copies (highp sampler2D foo = bar) that are invalid in OpenGL GLSL
+	if (id >= ir.ids.size())
+		return false;
 
-	auto *var = maybe_get<SPIRVariable>(id);
-	if (var)
+	switch (ir.ids[id].get_type())
 	{
+	case TypeVariable:
+	{
+		// If id is a variable we will try to forward it regardless of force_temporary check below.
 		// Never forward volatile builtin variables, e.g. SPIR-V 1.6 HelperInvocation.
-		return !(has_decoration(id, DecorationBuiltIn) && has_decoration(id, DecorationVolatile));
+		const Meta *m = ir.find_meta(id);
+		return !(m && m->decoration.decoration_flags.get(DecorationBuiltIn) &&
+		         m->decoration.decoration_flags.get(DecorationVolatile));
 	}
 
-	// For debugging emit temporary variables for all expressions
-	if (options.force_temporary)
-		return false;
-
-	// If an expression carries enough dependencies we need to stop forwarding at some point,
-	// or we explode compilers. There are usually limits to how much we can nest expressions.
-	auto *expr = maybe_get<SPIRExpression>(id);
-	const uint32_t max_expression_dependencies = 64;
-	if (expr && expr->expression_dependencies.size() >= max_expression_dependencies)
-		return false;
-
-	if (expr && expr->loaded_from
-		&& has_decoration(expr->loaded_from, DecorationBuiltIn)
-		&& has_decoration(expr->loaded_from, DecorationVolatile))
+	case TypeExpression:
 	{
-		// Never forward volatile builtin variables, e.g. SPIR-V 1.6 HelperInvocation.
-		return false;
+		// For debugging emit temporary variables for all expressions
+		if (options.force_temporary)
+			return false;
+
+		const auto &expr = get<SPIRExpression>(id);
+		// If an expression carries enough dependencies we need to stop forwarding at some point,
+		// or we explode compilers. There are usually limits to how much we can nest expressions.
+		const uint32_t max_expression_dependencies = 64;
+		if (expr.expression_dependencies.size() >= max_expression_dependencies)
+			return false;
+
+		if (expr.loaded_from)
+		{
+			const Meta *m = ir.find_meta(expr.loaded_from);
+			if (m && m->decoration.decoration_flags.get(DecorationBuiltIn) &&
+			    m->decoration.decoration_flags.get(DecorationVolatile))
+			{
+				// Never forward volatile builtin variables, e.g. SPIR-V 1.6 HelperInvocation.
+				return false;
+			}
+		}
+
+		return expr.immutable || expr.buffer_pointer;
 	}
 
-	// Immutable expression can always be forwarded.
-	if (is_immutable(id))
-		return true;
+	case TypeConstant:
+	case TypeConstantOp:
+	case TypeUndef:
+		return !options.force_temporary;
 
-	if (expr && expr->buffer_pointer)
-		return true;
+	case TypeAccessChain:
+		return !options.force_temporary && get<SPIRAccessChain>(id).immutable;
 
-	return false;
+	default:
+		return false;
+	}
 }
 
 bool CompilerGLSL::should_suppress_usage_tracking(uint32_t id) const
@@ -12499,11 +12851,13 @@ bool CompilerGLSL::should_suppress_usage_tracking(uint32_t id) const
 
 void CompilerGLSL::track_expression_read(uint32_t id)
 {
+	const SPIRExpression *expr = nullptr;
 	switch (ir.ids[id].get_type())
 	{
 	case TypeExpression:
 	{
 		auto &e = get<SPIRExpression>(id);
+		expr = &e;
 		for (auto implied_read : e.implied_read_expressions)
 			track_expression_read(implied_read);
 		break;
@@ -12532,14 +12886,11 @@ void CompilerGLSL::track_expression_read(uint32_t id)
 		// but access it inside a loop, we're implicitly reading it multiple times.
 		// If the expression in question is expensive, we should hoist it out to avoid relying on loop-invariant code motion
 		// working inside the backend compiler.
-		if (expression_read_implies_multiple_reads(id))
+		if (expr && current_loop_level > expr->emitted_loop_level)
 			v++;
 
 		if (v >= 2)
 		{
-			//if (v == 2)
-			//    fprintf(stderr, "ID %u was forced to temporary due to more than 1 expression use!\n", id);
-
 			// Force a recompile after this pass to avoid forwarding this variable.
 			force_temporary_and_recompile(id);
 		}
@@ -13361,7 +13712,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 #define GLSL_BOP(op) emit_binary_op(ops[0], ops[1], ops[2], ops[3], #op)
 #define GLSL_BOP_CAST(op, type) \
 	emit_binary_op_cast(ops[0], ops[1], ops[2], ops[3], #op, type, \
-	                    opcode_is_sign_invariant(opcode), implicit_integer_promotion)
+	                    opcode_is_sign_invariant(opcode), get_implicit_integer_promotion())
 #define GLSL_UOP(op) emit_unary_op(ops[0], ops[1], ops[2], #op)
 #define GLSL_UOP_CAST(op) emit_unary_op_cast(ops[0], ops[1], ops[2], #op)
 #define GLSL_QFOP(op) emit_quaternary_func_op(ops[0], ops[1], ops[2], ops[3], ops[4], ops[5], #op)
@@ -13369,20 +13720,18 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 #define GLSL_BFOP(op) emit_binary_func_op(ops[0], ops[1], ops[2], ops[3], #op)
 #define GLSL_BFOP_CAST(op, type) \
 	emit_binary_func_op_cast(ops[0], ops[1], ops[2], ops[3], #op, type, opcode_is_sign_invariant(opcode))
-#define GLSL_BFOP(op) emit_binary_func_op(ops[0], ops[1], ops[2], ops[3], #op)
 #define GLSL_UFOP(op) emit_unary_func_op(ops[0], ops[1], ops[2], #op)
 
-	// If we need to do implicit bitcasts, make sure we do it with the correct type.
-	uint32_t integer_width = get_integer_width_for_instruction(instruction);
-	auto int_type = to_signed_basetype(integer_width);
-	auto uint_type = to_unsigned_basetype(integer_width);
-
-	// Handle C implicit integer promotion rules.
-	// If we get implicit promotion to int, need to make sure we cast by value to intended return type,
-	// otherwise, future sign-dependent operations and bitcasts will break.
-	bool implicit_integer_promotion = integer_width < 32 && backend.implicit_c_integer_promotion_rules &&
-	                                  opcode_can_promote_integer_implicitly(opcode) &&
-	                                  get<SPIRType>(ops[0]).vecsize == 1;
+	// Lazily resolve integer width/sign types and C implicit integer promotion only for integer opcodes.
+	const Op orig_opcode = opcode;
+	auto get_int_type = [&]() { return to_signed_basetype(get_integer_width_for_instruction(instruction)); };
+	auto get_uint_type = [&]() { return to_unsigned_basetype(get_integer_width_for_instruction(instruction)); };
+	auto get_implicit_integer_promotion = [&]() {
+		return backend.implicit_c_integer_promotion_rules &&
+		       opcode_can_promote_integer_implicitly(orig_opcode) &&
+		       get_integer_width_for_instruction(instruction) < 32 &&
+		       get<SPIRType>(ops[0]).vecsize == 1;
+	};
 
 	opcode = get_remapped_spirv_op(opcode);
 
@@ -13753,6 +14102,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		expr.buffer_pointer = true;
 		expr.implied_read_expressions = chain_expr->implied_read_expressions;
 		expr.expression_dependencies = chain_expr->expression_dependencies;
+		expr.clean_invalid_epoch = 0;
 		expr.immutable = false;
 
 		// If the buffer pointer is marked non-writable, ignore alias tracking by flagging the expression as immutable.
@@ -14202,7 +14552,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 
 			statement(chain, " = ", expr, ";");
 			set<SPIRExpression>(id, to_expression(composite), result_type, true);
-			invalid_expressions.insert(composite);
+			invalidate_expression(composite);
 			composite_insert_overwritten.insert(composite);
 		}
 		else
@@ -14321,6 +14671,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			{
 				e.implied_read_expressions = rhs_expr->implied_read_expressions;
 				e.expression_dependencies = rhs_expr->expression_dependencies;
+				e.clean_invalid_epoch = 0;
 			}
 		}
 		break;
@@ -14472,7 +14823,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		break;
 
 	case OpSNegate:
-		if (implicit_integer_promotion || expression_type_id(ops[2]) != ops[0])
+		if (get_implicit_integer_promotion() || expression_type_id(ops[2]) != ops[0])
 			GLSL_UOP_CAST(-);
 		else
 			GLSL_UOP(-);
@@ -14661,6 +15012,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		uint32_t op1 = ops[3];
 
 		auto &out_type = get<SPIRType>(result_type);
+		auto int_type = get_int_type();
 
 		bool forward = should_forward(op0) && should_forward(op1);
 		string cast_op0, cast_op1;
@@ -14669,7 +15021,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		// Needs special handling.
 		auto expr = join(cast_op0, " - ", cast_op1, " * ", "(", cast_op0, " / ", cast_op1, ")");
 
-		if (implicit_integer_promotion)
+		if (get_implicit_integer_promotion())
 		{
 			expr = join(type_to_glsl(get<SPIRType>(result_type)), '(', expr, ')');
 		}
@@ -14679,18 +15031,17 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			expr = join(bitcast_glsl_op(out_type, expected_type), '(', expr, ')');
 		}
 
-		emit_op(result_type, result_id, expr, forward);
-		inherit_expression_dependencies(result_id, op0);
-		inherit_expression_dependencies(result_id, op1);
+		emit_op(result_type, result_id, std::move(expr), forward);
+		inherit_expression_dependencies(result_id, op0, op1);
 		break;
 	}
 
 	case OpSDiv:
-		GLSL_BOP_CAST(/, int_type);
+		GLSL_BOP_CAST(/, get_int_type());
 		break;
 
 	case OpUDiv:
-		GLSL_BOP_CAST(/, uint_type);
+		GLSL_BOP_CAST(/, get_uint_type());
 		break;
 
 	case OpIAddCarry:
@@ -14740,11 +15091,11 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		break;
 
 	case OpShiftRightLogical:
-		GLSL_BOP_CAST(>>, uint_type);
+		GLSL_BOP_CAST(>>, get_uint_type());
 		break;
 
 	case OpShiftRightArithmetic:
-		GLSL_BOP_CAST(>>, int_type);
+		GLSL_BOP_CAST(>>, get_int_type());
 		break;
 
 	case OpShiftLeftLogical:
@@ -14776,18 +15127,18 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	}
 
 	case OpNot:
-		if (implicit_integer_promotion || expression_type_id(ops[2]) != ops[0])
+		if (get_implicit_integer_promotion() || expression_type_id(ops[2]) != ops[0])
 			GLSL_UOP_CAST(~);
 		else
 			GLSL_UOP(~);
 		break;
 
 	case OpUMod:
-		GLSL_BOP_CAST(%, uint_type);
+		GLSL_BOP_CAST(%, get_uint_type());
 		break;
 
 	case OpSMod:
-		GLSL_BOP_CAST(%, int_type);
+		GLSL_BOP_CAST(%, get_int_type());
 		break;
 
 	case OpFMod:
@@ -14888,9 +15239,9 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	case OpIEqual:
 	{
 		if (expression_type(ops[2]).vecsize > 1)
-			GLSL_BFOP_CAST(equal, int_type);
+			GLSL_BFOP_CAST(equal, get_int_type());
 		else
-			GLSL_BOP_CAST(==, int_type);
+			GLSL_BOP_CAST(==, get_int_type());
 		break;
 	}
 
@@ -14907,9 +15258,9 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	case OpINotEqual:
 	{
 		if (expression_type(ops[2]).vecsize > 1)
-			GLSL_BFOP_CAST(notEqual, int_type);
+			GLSL_BFOP_CAST(notEqual, get_int_type());
 		else
-			GLSL_BOP_CAST(!=, int_type);
+			GLSL_BOP_CAST(!=, get_int_type());
 		break;
 	}
 
@@ -14930,7 +15281,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	case OpUGreaterThan:
 	case OpSGreaterThan:
 	{
-		auto type = opcode == OpUGreaterThan ? uint_type : int_type;
+		auto type = opcode == OpUGreaterThan ? get_uint_type() : get_int_type();
 		if (expression_type(ops[2]).vecsize > 1)
 			GLSL_BFOP_CAST(greaterThan, type);
 		else
@@ -14950,7 +15301,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	case OpUGreaterThanEqual:
 	case OpSGreaterThanEqual:
 	{
-		auto type = opcode == OpUGreaterThanEqual ? uint_type : int_type;
+		auto type = opcode == OpUGreaterThanEqual ? get_uint_type() : get_int_type();
 		if (expression_type(ops[2]).vecsize > 1)
 			GLSL_BFOP_CAST(greaterThanEqual, type);
 		else
@@ -14970,7 +15321,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	case OpULessThan:
 	case OpSLessThan:
 	{
-		auto type = opcode == OpULessThan ? uint_type : int_type;
+		auto type = opcode == OpULessThan ? get_uint_type() : get_int_type();
 		if (expression_type(ops[2]).vecsize > 1)
 			GLSL_BFOP_CAST(lessThan, type);
 		else
@@ -14990,7 +15341,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	case OpULessThanEqual:
 	case OpSLessThanEqual:
 	{
-		auto type = opcode == OpULessThanEqual ? uint_type : int_type;
+		auto type = opcode == OpULessThanEqual ? get_uint_type() : get_int_type();
 		if (expression_type(ops[2]).vecsize > 1)
 			GLSL_BFOP_CAST(lessThanEqual, type);
 		else
@@ -15013,7 +15364,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	case OpUConvert:
 	case OpConvertUToF:
 	{
-		auto input_type = opcode == OpSConvert || opcode == OpConvertSToF ? int_type : uint_type;
+		auto input_type = opcode == OpSConvert || opcode == OpConvertSToF ? get_int_type() : get_uint_type();
 		uint32_t result_type = ops[0];
 		uint32_t id = ops[1];
 
@@ -15235,6 +15586,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 
 	case OpBitFieldSExtract:
 	{
+		auto int_type = get_int_type();
 		emit_trinary_func_op_bitextract(ops[0], ops[1], ops[2], ops[3], ops[4], "bitfieldExtract", int_type, int_type,
 		                                SPIRType::Int, SPIRType::Int);
 		break;
@@ -15242,6 +15594,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 
 	case OpBitFieldUExtract:
 	{
+		auto uint_type = get_uint_type();
 		emit_trinary_func_op_bitextract(ops[0], ops[1], ops[2], ops[3], ops[4], "bitfieldExtract", uint_type, uint_type,
 		                                SPIRType::Int, SPIRType::Int);
 		break;
@@ -15255,25 +15608,34 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 	case OpBitCount:
 	{
 		auto basetype = expression_type(ops[2]).basetype;
-		emit_unary_func_op_cast(ops[0], ops[1], ops[2], "bitCount", basetype, int_type);
+		emit_unary_func_op_cast(ops[0], ops[1], ops[2], "bitCount", basetype, get_int_type());
 		break;
 	}
 
 	// SPV_INTEL_shader_integer_functions2
 	case OpUCountLeadingZerosINTEL:
+	{
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		auto uint_type = get_uint_type();
 		emit_unary_func_op_cast(ops[0], ops[1], ops[2], "countLeadingZeros", uint_type, uint_type);
 		break;
+	}
 
 	case OpUCountTrailingZerosINTEL:
+	{
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		auto uint_type = get_uint_type();
 		emit_unary_func_op_cast(ops[0], ops[1], ops[2], "countTrailingZeros", uint_type, uint_type);
 		break;
+	}
 
 	case OpAbsISubINTEL:
 	case OpAbsUSubINTEL:
 	{
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		uint32_t w = get_integer_width_for_instruction(instruction);
+		auto int_type = to_signed_basetype(w);
+		auto uint_type = to_unsigned_basetype(w);
 		string cast_op0, cast_op1;
 		auto input_type = opcode == OpAbsISubINTEL ? int_type : uint_type;
 		auto expected_type = binary_op_bitcast_helper(cast_op0, cast_op1, input_type, ops[2], ops[3], false);
@@ -15282,60 +15644,59 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		auto expr = join("absoluteDifference(", cast_op0, ", ", cast_op1, ")");
 		if (out_type.basetype != uint_type)
 			expr = join(bitcast_glsl_op(out_type, expected_type), "(", expr, ")");
-		emit_op(ops[0], ops[1], expr, should_forward(ops[2]) && should_forward(ops[3]));
-		inherit_expression_dependencies(ops[1], ops[2]);
-		inherit_expression_dependencies(ops[1], ops[3]);
+		emit_op(ops[0], ops[1], std::move(expr), should_forward(ops[2]) && should_forward(ops[3]));
+		inherit_expression_dependencies(ops[1], ops[2], ops[3]);
 		break;
 	}
 
 	case OpIAddSatINTEL:
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
-		GLSL_BFOP_CAST(addSaturate, int_type);
+		GLSL_BFOP_CAST(addSaturate, get_int_type());
 		break;
 
 	case OpUAddSatINTEL:
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
-		GLSL_BFOP_CAST(addSaturate, uint_type);
+		GLSL_BFOP_CAST(addSaturate, get_uint_type());
 		break;
 
 	case OpIAverageINTEL:
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
-		GLSL_BFOP_CAST(average, int_type);
+		GLSL_BFOP_CAST(average, get_int_type());
 		break;
 
 	case OpUAverageINTEL:
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
-		GLSL_BFOP_CAST(average, uint_type);
+		GLSL_BFOP_CAST(average, get_uint_type());
 		break;
 
 	case OpIAverageRoundedINTEL:
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
-		GLSL_BFOP_CAST(averageRounded, int_type);
+		GLSL_BFOP_CAST(averageRounded, get_int_type());
 		break;
 
 	case OpUAverageRoundedINTEL:
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
-		GLSL_BFOP_CAST(averageRounded, uint_type);
+		GLSL_BFOP_CAST(averageRounded, get_uint_type());
 		break;
 
 	case OpISubSatINTEL:
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
-		GLSL_BFOP_CAST(subtractSaturate, int_type);
+		GLSL_BFOP_CAST(subtractSaturate, get_int_type());
 		break;
 
 	case OpUSubSatINTEL:
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
-		GLSL_BFOP_CAST(subtractSaturate, uint_type);
+		GLSL_BFOP_CAST(subtractSaturate, get_uint_type());
 		break;
 
 	case OpIMul32x16INTEL:
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
-		GLSL_BFOP_CAST(multiply32x16, int_type);
+		GLSL_BFOP_CAST(multiply32x16, get_int_type());
 		break;
 
 	case OpUMul32x16INTEL:
 		require_extension_internal("GL_INTEL_shader_integer_functions2");
-		GLSL_BFOP_CAST(multiply32x16, uint_type);
+		GLSL_BFOP_CAST(multiply32x16, get_uint_type());
 		break;
 
 	// Atomics
@@ -15575,7 +15936,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		if (options.es)
 			SPIRV_CROSS_THROW("Sparse feedback is not supported in GLSL.");
 		require_extension_internal("GL_ARB_sparse_texture2");
-		emit_unary_func_op_cast(ops[0], ops[1], ops[2], "sparseTexelsResidentARB", int_type, SPIRType::Boolean);
+		emit_unary_func_op_cast(ops[0], ops[1], ops[2], "sparseTexelsResidentARB", get_int_type(), SPIRType::Boolean);
 		break;
 
 	case OpImage:
@@ -21521,15 +21882,19 @@ std::string CompilerGLSL::format_float(float value) const
 	if (float_str_cache.empty())
 		float_str_cache.resize(256);
 
-	uint32_t slot = ((bits ^ (bits >> 16)) * 2654435761u) >> 24;
+	uint32_t slot = (((bits ^ (bits >> 16)) * 2654435761u) >> 24) & 255u;
 	auto &entry = float_str_cache[slot];
-	if (entry.valid && entry.bits == bits)
-		return entry.str;
+	if (entry.len != 0 && entry.bits == bits)
+		return std::string(entry.buf, entry.len);
 
-	entry.bits = bits;
-	entry.valid = true;
-	entry.str = convert_to_string(value, current_locale_radix_character);
-	return entry.str;
+	std::string s = convert_to_string(value, current_locale_radix_character);
+	if (s.size() <= sizeof(entry.buf))
+	{
+		entry.bits = bits;
+		entry.len = static_cast<uint8_t>(s.size());
+		memcpy(entry.buf, s.data(), s.size());
+	}
+	return s;
 }
 
 std::string CompilerGLSL::format_double(double value) const
@@ -21560,19 +21925,21 @@ std::string CompilerGLSL::to_pretty_expression_if_int_constant(
 
 uint32_t CompilerGLSL::get_fp_fast_math_flags_for_op(uint32_t result_type, uint32_t id) const
 {
-	uint32_t fp_flags = ~0;
+	uint32_t fp_flags = ~0u;
 
-	if (!type_is_floating_point(get<SPIRType>(result_type)))
+	const auto &res_type = get<SPIRType>(result_type);
+	if (!type_is_floating_point(res_type))
 		return fp_flags;
 
-	auto &ep = get_entry_point();
-
+	const Meta *m = id != 0 ? ir.find_meta(id) : nullptr;
 	// Per-operation flag supersedes all defaults.
-	if (id != 0 && has_decoration(id, DecorationFPFastMathMode))
-		return get_decoration(id, DecorationFPFastMathMode);
+	if (m && m->decoration.decoration_flags.get(DecorationFPFastMathMode))
+		return m->decoration.fp_fast_math_mode;
+
+	const auto &ep = get_entry_point();
 
 	// Handle float_controls1 execution modes.
-	uint32_t width = get<SPIRType>(result_type).width;
+	uint32_t width = res_type.width;
 
 	bool szinp = false;
 
@@ -21602,33 +21969,42 @@ uint32_t CompilerGLSL::get_fp_fast_math_flags_for_op(uint32_t result_type, uint3
 		fp_flags &= ~(FPFastMathModeNSZMask | FPFastMathModeNotInfMask | FPFastMathModeNotNaNMask);
 
 	// Legacy NoContraction deals with any kind of transform to the expression.
-	if (id != 0 && has_decoration(id, DecorationNoContraction))
+	if (m && m->decoration.decoration_flags.get(DecorationNoContraction))
 		fp_flags &= ~(FPFastMathModeAllowContractMask | FPFastMathModeAllowTransformMask | FPFastMathModeAllowReassocMask);
 
 	// Handle float_controls2 execution modes.
-	bool found_default = false;
-	for (auto &fp_pair : ep.fp_fast_math_defaults)
+	if (!ep.fp_fast_math_defaults.empty())
 	{
-		if (get<SPIRType>(fp_pair.first).width == width && fp_pair.second)
+		bool found_default = false;
+		for (auto &fp_pair : ep.fp_fast_math_defaults)
 		{
-			fp_flags &= get<SPIRConstant>(fp_pair.second).scalar();
-			found_default = true;
+			if (get<SPIRType>(fp_pair.first).width == width && fp_pair.second)
+			{
+				fp_flags &= get<SPIRConstant>(fp_pair.second).scalar();
+				found_default = true;
+			}
 		}
-	}
 
-	// From SPV_KHR_float_controls2:
-	// "This definition implies that, if the entry point set any FPFastMathDefault execution mode
-	// then any type for which a default is not set uses no fast math flags
-	// (although this can still be overridden on a per-operation basis).
-	// Modules must not mix setting fast math modes explicitly using this extension and relying on older API defaults."
-	if (!found_default && !ep.fp_fast_math_defaults.empty())
-		fp_flags = 0;
+		// From SPV_KHR_float_controls2:
+		// "This definition implies that, if the entry point set any FPFastMathDefault execution mode
+		// then any type for which a default is not set uses no fast math flags
+		// (although this can still be overridden on a per-operation basis).
+		// Modules must not mix setting fast math modes explicitly using this extension and relying on older API defaults."
+		if (!found_default)
+			fp_flags = 0;
+	}
 
 	return fp_flags;
 }
 
 bool CompilerGLSL::has_legacy_nocontract(uint32_t result_type, uint32_t id) const
 {
+	const Meta *m = id != 0 ? ir.find_meta(id) : nullptr;
+	const bool has_fp_deco = m && (m->decoration.decoration_flags.get(DecorationFPFastMathMode) ||
+	                               m->decoration.decoration_flags.get(DecorationNoContraction));
+	if (!has_fp_deco && get_entry_point().fp_fast_math_defaults.empty())
+		return false;
+
 	const auto fp_flags = FPFastMathModeAllowContractMask |
 	                      FPFastMathModeAllowTransformMask |
 	                      FPFastMathModeAllowReassocMask;

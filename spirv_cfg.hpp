@@ -125,6 +125,7 @@ private:
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> virtual_dominance_preceding_edges;
 	std::unordered_map<uint32_t, SmallVector<uint32_t>> succeeding_edges;
 	std::unordered_map<uint32_t, uint32_t> immediate_dominators;
+	mutable std::unordered_map<uint32_t, uint32_t> loop_dominators;
 	std::unordered_map<uint32_t, VisitOrder> visit_order;
 	SmallVector<uint32_t> post_order;
 	SmallVector<uint32_t> empty_vector;

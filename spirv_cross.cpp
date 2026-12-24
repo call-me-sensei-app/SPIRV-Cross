@@ -562,7 +562,7 @@ void Compiler::register_write(uint32_t chain)
 void Compiler::flush_dependees(SPIRVariable &var)
 {
 	for (auto expr : var.dependees)
-		invalid_expressions.insert(expr);
+		invalidate_expression(expr);
 	var.dependees.clear();
 }
 
@@ -572,7 +572,7 @@ void Compiler::flush_dependees(SPIRExpression &expr)
 	// where it's both an expression (chain into global heap) and a memory declaration at the same time ...
 	assert(expr.buffer_pointer);
 	for (auto dep : expr.buffer_pointer_dependees)
-		invalid_expressions.insert(dep);
+		invalidate_expression(dep);
 	expr.buffer_pointer_dependees.clear();
 }
 
@@ -595,7 +595,7 @@ void Compiler::flush_control_dependent_expressions(uint32_t block_id)
 {
 	auto &block = get<SPIRBlock>(block_id);
 	for (auto &expr : block.invalidate_expressions)
-		invalid_expressions.insert(expr);
+		invalidate_expression(expr);
 	block.invalidate_expressions.clear();
 }
 
@@ -2674,63 +2674,36 @@ void Compiler::add_active_interface_variable(uint32_t var_id)
 	}
 }
 
-void Compiler::inherit_expression_dependencies(uint32_t dst, uint32_t source_expression)
+void Compiler::merge_expression_dependencies(SmallVector<ID> &e_deps, const SmallVector<ID> &s_deps, ID src_id)
 {
-	if (!is_position_invariant())
-	{
-		// Don't inherit any expression dependencies if the expression in dst
-		// is not a forwarded temporary.
-		if (!forwarded_temporaries.count(dst) || forced_temporaries.count(dst))
-			return;
-	}
-
-	auto *ptr_e = maybe_get<SPIRExpression>(dst);
-
-	if (is_position_invariant() && ptr_e && maybe_get<SPIRExpression>(source_expression))
-	{
-		auto &deps = ptr_e->invariance_dependencies;
-		if (std::find(deps.begin(), deps.end(), source_expression) == deps.end())
-			deps.push_back(source_expression);
-	}
-
-	// Don't inherit any expression dependencies if the expression in dst
-	// is not a forwarded temporary.
-	if (!forwarded_temporaries.count(dst) || forced_temporaries.count(dst))
-	{
-		return;
-	}
-
-	auto &e = *ptr_e;
-	auto *phi = maybe_get<SPIRVariable>(source_expression);
-	if (phi && phi->phi_variable)
-	{
-		// We have used a phi variable, which can change at the end of the block,
-		// so make sure we take a dependency on this phi variable.
-		phi->dependees.push_back(dst);
-	}
-
-	auto *s = maybe_get<SPIRExpression>(source_expression);
-	if (!s)
-		return;
-
-	auto &e_deps = e.expression_dependencies;
-	const auto &s_deps = s->expression_dependencies;
-	const ID src_id(source_expression);
-
 	// Both e_deps and s_deps are maintained in strictly sorted unique order.
-	if (s_deps.empty())
+	const size_t sn = s_deps.size();
+	if (sn == 0 || &e_deps == &s_deps)
 	{
+		if (e_deps.empty() || e_deps.back() < src_id)
+		{
+			e_deps.push_back(src_id);
+			return;
+		}
 		auto it = std::lower_bound(e_deps.begin(), e_deps.end(), src_id);
 		if (it == e_deps.end() || *it != src_id)
 			e_deps.insert(it, src_id);
 		return;
 	}
 
-	if (e_deps.empty())
+	const size_t en = e_deps.size();
+	if (en == 0)
 	{
-		e_deps.reserve(s_deps.size() + 1);
+		if (s_deps[sn - 1] < src_id)
+		{
+			e_deps.reserve(sn + 1);
+			e_deps.insert(e_deps.end(), s_deps.begin(), s_deps.end());
+			e_deps.push_back(src_id);
+			return;
+		}
+		e_deps.reserve(sn + 1);
 		bool inserted_src = false;
-		for (size_t i = 0, n = s_deps.size(); i < n; i++)
+		for (size_t i = 0; i < sn; i++)
 		{
 			ID sv = s_deps[i];
 			if (!inserted_src && src_id <= sv)
@@ -2747,56 +2720,384 @@ void Compiler::inherit_expression_dependencies(uint32_t dst, uint32_t source_exp
 		return;
 	}
 
-	// O(|e| + |s|) sorted union merge with src_id into reusable scratch buffer.
-	scratch_expression_deps.clear();
-	scratch_expression_deps.reserve(e_deps.size() + s_deps.size() + 1);
-	size_t ei = 0, en = e_deps.size();
-	size_t si = 0, sn = s_deps.size();
-	bool src_done = false;
+	// O(|e| + |s|) sorted union merge with src_id into uninitialized stack buffer (zero memset, zero over-alloc).
+	const size_t max_out = en + sn + 1;
+	uint32_t stack_buf[132];
+	uint32_t *out = stack_buf;
+	if (max_out > 132)
+	{
+		scratch_expression_deps.resize(max_out);
+		out = scratch_expression_deps.data();
+	}
 
-	auto push_uniq = [&](ID v) {
-		if (!src_done && src_id <= v)
+	const ID *ep = e_deps.data();
+	const ID *sp = s_deps.data();
+	const uint32_t src_u = uint32_t(src_id);
+	size_t ei = 0, si = 0, out_n = 0;
+
+	if (uint32_t(ep[en - 1]) < src_u && uint32_t(sp[sn - 1]) < src_u)
+	{
+		while (ei < en && si < sn)
 		{
-			if (scratch_expression_deps.empty() || scratch_expression_deps.back() != src_id)
-				scratch_expression_deps.push_back(src_id);
-			src_done = true;
-			if (src_id == v)
-				return;
+			uint32_t ev = uint32_t(ep[ei]);
+			uint32_t sv = uint32_t(sp[si]);
+			if (ev < sv)
+			{
+				out[out_n++] = ev;
+				ei++;
+			}
+			else if (sv < ev)
+			{
+				out[out_n++] = sv;
+				si++;
+			}
+			else
+			{
+				out[out_n++] = ev;
+				ei++;
+				si++;
+			}
 		}
-		if (scratch_expression_deps.empty() || scratch_expression_deps.back() != v)
-			scratch_expression_deps.push_back(v);
+		while (ei < en)
+			out[out_n++] = uint32_t(ep[ei++]);
+		while (si < sn)
+			out[out_n++] = uint32_t(sp[si++]);
+		out[out_n++] = src_u;
+	}
+	else
+	{
+		bool src_done = false;
+		auto push_uniq = [&](uint32_t v) {
+			if (!src_done && src_u <= v)
+			{
+				if (out_n == 0 || out[out_n - 1] != src_u)
+					out[out_n++] = src_u;
+				src_done = true;
+				if (src_u == v)
+					return;
+			}
+			if (out_n == 0 || out[out_n - 1] != v)
+				out[out_n++] = v;
+		};
+
+		while (ei < en && si < sn)
+		{
+			uint32_t ev = uint32_t(ep[ei]);
+			uint32_t sv = uint32_t(sp[si]);
+			if (ev < sv)
+			{
+				push_uniq(ev);
+				ei++;
+			}
+			else if (sv < ev)
+			{
+				push_uniq(sv);
+				si++;
+			}
+			else
+			{
+				push_uniq(ev);
+				ei++;
+				si++;
+			}
+		}
+		while (ei < en)
+			push_uniq(uint32_t(ep[ei++]));
+		while (si < sn)
+			push_uniq(uint32_t(sp[si++]));
+		if (!src_done)
+			out[out_n++] = src_u;
+	}
+
+	e_deps.clear();
+	e_deps.insert(e_deps.end(), out, out + out_n);
+}
+
+void Compiler::inherit_expression_dependencies(uint32_t dst, uint32_t source_expression)
+{
+	const bool pos_inv = is_position_invariant();
+	const bool forwarded = forwarded_temporaries.count(dst) != 0 && forced_temporaries.count(dst) == 0;
+	if (!pos_inv && !forwarded)
+		return;
+
+	auto *ptr_e = maybe_get<SPIRExpression>(dst);
+
+	if (pos_inv && ptr_e && source_expression < ir.ids.size() && ir.ids[source_expression].get_type() == TypeExpression)
+	{
+		auto &deps = ptr_e->invariance_dependencies;
+		if (std::find(deps.begin(), deps.end(), source_expression) == deps.end())
+			deps.push_back(source_expression);
+	}
+
+	if (!forwarded || source_expression >= ir.ids.size())
+		return;
+
+	auto &e = *ptr_e;
+	switch (ir.ids[source_expression].get_type())
+	{
+	case TypeVariable:
+	{
+		auto &phi = get<SPIRVariable>(source_expression);
+		if (phi.phi_variable)
+		{
+			// We have used a phi variable, which can change at the end of the block,
+			// so make sure we take a dependency on this phi variable.
+			phi.dependees.push_back(dst);
+		}
+		return;
+	}
+	case TypeExpression:
+	{
+		const auto &s = get<SPIRExpression>(source_expression);
+		const bool was_empty = e.expression_dependencies.empty();
+		merge_expression_dependencies(e.expression_dependencies, s.expression_dependencies, ID(source_expression));
+		if (was_empty)
+		{
+			if (invalid_expressions_epoch != 0 && s.clean_invalid_epoch == invalid_expressions_epoch &&
+			    !invalid_expressions.count(dst))
+				e.clean_invalid_epoch = invalid_expressions_epoch;
+			else
+				e.clean_invalid_epoch = 0;
+		}
+		else if (e.clean_invalid_epoch != 0 && s.clean_invalid_epoch != e.clean_invalid_epoch)
+		{
+			e.clean_invalid_epoch = 0;
+		}
+		return;
+	}
+	default:
+		return;
+	}
+}
+
+void Compiler::inherit_expression_dependencies(uint32_t dst, uint32_t src0, uint32_t src1)
+{
+	const bool pos_inv = is_position_invariant();
+	const bool forwarded = forwarded_temporaries.count(dst) != 0 && forced_temporaries.count(dst) == 0;
+	if (!pos_inv && !forwarded)
+		return;
+
+	auto *ptr_e = maybe_get<SPIRExpression>(dst);
+
+	if (pos_inv && ptr_e)
+	{
+		if (src0 < ir.ids.size() && ir.ids[src0].get_type() == TypeExpression)
+		{
+			auto &deps = ptr_e->invariance_dependencies;
+			if (std::find(deps.begin(), deps.end(), src0) == deps.end())
+				deps.push_back(src0);
+		}
+		if (src1 < ir.ids.size() && ir.ids[src1].get_type() == TypeExpression)
+		{
+			auto &deps = ptr_e->invariance_dependencies;
+			if (std::find(deps.begin(), deps.end(), src1) == deps.end())
+				deps.push_back(src1);
+		}
+	}
+
+	if (!forwarded)
+		return;
+
+	auto &e = *ptr_e;
+	auto resolve_src = [&](uint32_t src) -> const SPIRExpression * {
+		if (src >= ir.ids.size())
+			return nullptr;
+		switch (ir.ids[src].get_type())
+		{
+		case TypeVariable:
+		{
+			auto &phi = get<SPIRVariable>(src);
+			if (phi.phi_variable)
+				phi.dependees.push_back(dst);
+			return nullptr;
+		}
+		case TypeExpression:
+			return &get<SPIRExpression>(src);
+		default:
+			return nullptr;
+		}
 	};
 
-	while (ei < en && si < sn)
+	const SPIRExpression *s0 = resolve_src(src0);
+	const SPIRExpression *s1 = resolve_src(src1);
+
+	if (!s0 && !s1)
+		return;
+
+	auto &e_deps = e.expression_dependencies;
+	const bool was_empty = e_deps.empty();
+
+	if (s0 && !s1)
 	{
-		ID ev = e_deps[ei];
-		ID sv = s_deps[si];
-		if (ev < sv)
+		merge_expression_dependencies(e_deps, s0->expression_dependencies, ID(src0));
+		if (was_empty)
 		{
-			push_uniq(ev);
-			ei++;
+			if (invalid_expressions_epoch != 0 && s0->clean_invalid_epoch == invalid_expressions_epoch &&
+			    !invalid_expressions.count(dst))
+				e.clean_invalid_epoch = invalid_expressions_epoch;
+			else
+				e.clean_invalid_epoch = 0;
 		}
-		else if (sv < ev)
+		else if (e.clean_invalid_epoch != 0 && s0->clean_invalid_epoch != e.clean_invalid_epoch)
 		{
-			push_uniq(sv);
-			si++;
+			e.clean_invalid_epoch = 0;
+		}
+		return;
+	}
+	if (!s0 && s1)
+	{
+		merge_expression_dependencies(e_deps, s1->expression_dependencies, ID(src1));
+		if (was_empty)
+		{
+			if (invalid_expressions_epoch != 0 && s1->clean_invalid_epoch == invalid_expressions_epoch &&
+			    !invalid_expressions.count(dst))
+				e.clean_invalid_epoch = invalid_expressions_epoch;
+			else
+				e.clean_invalid_epoch = 0;
+		}
+		else if (e.clean_invalid_epoch != 0 && s1->clean_invalid_epoch != e.clean_invalid_epoch)
+		{
+			e.clean_invalid_epoch = 0;
+		}
+		return;
+	}
+
+	// Fast path: merge s0_deps + s1_deps + {src0, src1} into uninitialized stack buffer and bulk-insert into empty e_deps.
+	if (was_empty && s0 != ptr_e && s1 != ptr_e)
+	{
+		const auto &a = s0->expression_dependencies;
+		const auto &b = s1->expression_dependencies;
+		const size_t an = a.size();
+		const size_t bn = b.size();
+		uint32_t id0 = src0, id1 = src1;
+		if (id1 < id0)
+			std::swap(id0, id1);
+		const bool same_src = (id0 == id1);
+
+		const size_t max_out = an + bn + (same_src ? 1 : 2);
+		uint32_t stack_buf[132];
+		uint32_t *out = stack_buf;
+		if (max_out > 132)
+		{
+			scratch_expression_deps.resize(max_out);
+			out = scratch_expression_deps.data();
+		}
+
+		const ID *ap = a.data();
+		const ID *bp = b.data();
+		size_t ai = 0, bi = 0, out_n = 0;
+
+		if ((an == 0 || uint32_t(ap[an - 1]) < id0) && (bn == 0 || uint32_t(bp[bn - 1]) < id0))
+		{
+			while (ai < an && bi < bn)
+			{
+				uint32_t av = uint32_t(ap[ai]);
+				uint32_t bv = uint32_t(bp[bi]);
+				if (av < bv)
+				{
+					out[out_n++] = av;
+					ai++;
+				}
+				else if (bv < av)
+				{
+					out[out_n++] = bv;
+					bi++;
+				}
+				else
+				{
+					out[out_n++] = av;
+					ai++;
+					bi++;
+				}
+			}
+			while (ai < an)
+				out[out_n++] = uint32_t(ap[ai++]);
+			while (bi < bn)
+				out[out_n++] = uint32_t(bp[bi++]);
+			out[out_n++] = id0;
+			if (!same_src)
+				out[out_n++] = id1;
 		}
 		else
 		{
-			push_uniq(ev);
-			ei++;
-			si++;
-		}
-	}
-	while (ei < en)
-		push_uniq(e_deps[ei++]);
-	while (si < sn)
-		push_uniq(s_deps[si++]);
-	if (!src_done)
-		scratch_expression_deps.push_back(src_id);
+			bool d0 = false;
+			bool d1 = same_src;
+			auto push_val = [&](uint32_t v) {
+				if (!d0 && id0 <= v)
+				{
+					if (out_n == 0 || out[out_n - 1] != id0)
+						out[out_n++] = id0;
+					d0 = true;
+					if (id0 == v)
+						return;
+				}
+				if (!d1 && id1 <= v)
+				{
+					if (out_n == 0 || out[out_n - 1] != id1)
+						out[out_n++] = id1;
+					d1 = true;
+					if (id1 == v)
+						return;
+				}
+				if (out_n == 0 || out[out_n - 1] != v)
+					out[out_n++] = v;
+			};
 
-	e_deps.clear();
-	e_deps.insert(e_deps.end(), scratch_expression_deps.begin(), scratch_expression_deps.end());
+			while (ai < an && bi < bn)
+			{
+				uint32_t av = uint32_t(ap[ai]);
+				uint32_t bv = uint32_t(bp[bi]);
+				if (av < bv)
+				{
+					push_val(av);
+					ai++;
+				}
+				else if (bv < av)
+				{
+					push_val(bv);
+					bi++;
+				}
+				else
+				{
+					push_val(av);
+					ai++;
+					bi++;
+				}
+			}
+			while (ai < an)
+				push_val(uint32_t(ap[ai++]));
+			while (bi < bn)
+				push_val(uint32_t(bp[bi++]));
+			if (!d0 && (out_n == 0 || out[out_n - 1] != id0))
+				out[out_n++] = id0;
+			if (!d1 && (out_n == 0 || out[out_n - 1] != id1))
+				out[out_n++] = id1;
+		}
+
+		e_deps.insert(e_deps.end(), out, out + out_n);
+		if (invalid_expressions_epoch != 0 && s0->clean_invalid_epoch == invalid_expressions_epoch &&
+		    s1->clean_invalid_epoch == invalid_expressions_epoch && !invalid_expressions.count(dst))
+			e.clean_invalid_epoch = invalid_expressions_epoch;
+		else
+			e.clean_invalid_epoch = 0;
+		return;
+	}
+
+	merge_expression_dependencies(e_deps, s0->expression_dependencies, ID(src0));
+	merge_expression_dependencies(e_deps, s1->expression_dependencies, ID(src1));
+	if (was_empty)
+	{
+		if (invalid_expressions_epoch != 0 && s0->clean_invalid_epoch == invalid_expressions_epoch &&
+		    s1->clean_invalid_epoch == invalid_expressions_epoch && !invalid_expressions.count(dst))
+			e.clean_invalid_epoch = invalid_expressions_epoch;
+		else
+			e.clean_invalid_epoch = 0;
+	}
+	else if (e.clean_invalid_epoch != 0 &&
+	         (s0->clean_invalid_epoch != e.clean_invalid_epoch || s1->clean_invalid_epoch != e.clean_invalid_epoch))
+	{
+		e.clean_invalid_epoch = 0;
+	}
 }
 
 SmallVector<EntryPoint> Compiler::get_entry_points_and_stages() const
@@ -2877,11 +3178,15 @@ const string &Compiler::get_cleansed_entry_point_name(const std::string &name, E
 
 const SPIREntryPoint &Compiler::get_entry_point() const
 {
+	if (ir.entry_points.size() == 1 && ir.entry_points.begin()->first == ir.default_entry_point)
+		return ir.entry_points.begin()->second;
 	return ir.entry_points.find(ir.default_entry_point)->second;
 }
 
 SPIREntryPoint &Compiler::get_entry_point()
 {
+	if (ir.entry_points.size() == 1 && ir.entry_points.begin()->first == ir.default_entry_point)
+		return ir.entry_points.begin()->second;
 	return ir.entry_points.find(ir.default_entry_point)->second;
 }
 
