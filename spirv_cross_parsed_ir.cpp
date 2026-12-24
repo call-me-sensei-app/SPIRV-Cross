@@ -149,6 +149,7 @@ void ParsedIR::set_id_bounds(uint32_t bounds)
 
 	block_meta.resize(bounds);
 	meta.reserve_ids(bounds);
+	load_type_width.resize(bounds, load_type_width_unset);
 }
 
 // Roll our own versions of these functions to avoid potential locale shenanigans.

@@ -874,7 +874,9 @@ protected:
 		}
 
 		Compiler &compiler;
-		std::unordered_map<uint32_t, uint32_t> result_types;
+		// Flat ID-indexed result type table with ~uint32_t(0) sentinel for unset entries.
+		std::vector<uint32_t> result_types;
+		void set_result_type(uint32_t id, uint32_t type_id);
 		const SPIRType *get_expression_result_type(uint32_t id) const;
 		bool enable_result_types = false;
 
@@ -986,7 +988,7 @@ protected:
 	DenseIdSet forwarded_temporaries;
 	DenseIdSet suppressed_usage_tracking;
 	DenseIdSet hoisted_temporaries;
-	std::unordered_set<uint32_t> forced_invariant_temporaries;
+	SmallIdSet forced_invariant_temporaries;
 
 	Bitset active_input_builtins;
 	Bitset active_output_builtins;
@@ -1004,7 +1006,7 @@ protected:
 	// There might be unrelated IDs found in this set which do not correspond to actual variables.
 	// This set should only be queried for the existence of samplers which are already known to be variables or parameter IDs.
 	// Similar is implemented for images, as well as if subpass inputs are needed.
-	std::unordered_set<uint32_t> comparison_ids;
+	SmallIdSet comparison_ids;
 	bool need_subpass_input = false;
 	bool need_subpass_input_ms = false;
 
@@ -1042,7 +1044,7 @@ protected:
 		const std::unordered_set<uint32_t> &dref_combined_samplers;
 
 		std::unordered_map<uint32_t, std::unordered_set<uint32_t>> dependency_hierarchy;
-		std::unordered_set<uint32_t> comparison_ids;
+		SmallIdSet comparison_ids;
 
 		void add_hierarchy_to_comparison_ids(uint32_t ids);
 		bool need_subpass_input = false;

@@ -1033,8 +1033,8 @@ protected:
 
 	std::unordered_map<uint32_t, std::set<uint32_t>> function_global_vars;
 	void extract_global_variables_from_function(uint32_t func_id, std::set<uint32_t> &added_arg_ids,
-	                                            std::unordered_set<uint32_t> &global_var_ids,
-	                                            std::unordered_set<uint32_t> &processed_func_ids);
+	                                            SmallIdSet &global_var_ids,
+	                                            SmallIdSet &processed_func_ids);
 	uint32_t add_interface_block(StorageClass storage, bool patch = false);
 	uint32_t add_interface_block_pointer(uint32_t ib_var_id, StorageClass storage);
 	uint32_t add_meshlet_block(bool per_primitive);
@@ -1166,7 +1166,7 @@ protected:
 	uint32_t get_declared_struct_size_msl(const SPIRType &struct_type) const;
 
 	std::string to_component_argument(uint32_t id);
-	void align_struct(SPIRType &ib_type, std::unordered_set<uint32_t> &aligned_structs);
+	void align_struct(SPIRType &ib_type, SmallIdSet &aligned_structs);
 	void mark_scalar_layout_structs(const SPIRType &ib_type);
 	void mark_struct_members_packed(const SPIRType &type);
 	void ensure_member_packing_rules_msl(SPIRType &ib_type, uint32_t index);
@@ -1282,7 +1282,7 @@ protected:
 	std::unordered_map<uint32_t, MSLShaderInterfaceVariable> inputs_by_builtin;
 	std::map<LocationComponentPair, MSLShaderInterfaceVariable> outputs_by_location;
 	std::unordered_map<uint32_t, MSLShaderInterfaceVariable> outputs_by_builtin;
-	std::unordered_set<uint32_t> workgroup_vec3_packed_structs;
+	SmallIdSet workgroup_vec3_packed_structs;
 	std::unordered_set<uint32_t> location_inputs_in_use;
 	std::unordered_set<uint32_t> location_inputs_in_use_fallback;
 	std::unordered_set<uint32_t> location_outputs_in_use;
@@ -1375,11 +1375,11 @@ protected:
 	std::unordered_map<SetBindingPair, MSLConstexprSampler, InternalHasher> constexpr_samplers_by_binding;
 	const MSLConstexprSampler *find_constexpr_sampler(uint32_t id) const;
 
-	std::unordered_set<uint32_t> buffers_requiring_array_length;
+	SmallIdSet buffers_requiring_array_length;
 	SmallVector<uint32_t> buffer_aliases_discrete;
-	std::unordered_set<uint32_t> atomic_image_vars_emulated; // Emulate texture2D atomic operations
-	std::unordered_set<uint32_t> pull_model_inputs;
-	std::unordered_set<uint32_t> recursive_inputs;
+	SmallIdSet atomic_image_vars_emulated; // Emulate texture2D atomic operations
+	SmallIdSet pull_model_inputs;
+	SmallIdSet recursive_inputs;
 
 	SmallVector<SPIRVariable *> entry_point_bindings;
 
@@ -1458,7 +1458,7 @@ protected:
 		void check_resource_write(uint32_t var_id);
 
 		CompilerMSL &self;
-		std::unordered_map<uint32_t, uint32_t> image_pointers_emulated; // Emulate texture2D atomic operations
+		DenseIdMap<uint32_t> image_pointers_emulated; // Emulate texture2D atomic operations
 		bool suppress_missing_prototypes = false;
 		bool uses_atomics = false;
 		bool uses_image_write = false;

@@ -1945,13 +1945,14 @@ const SmallVector<SPIRBlock::Case> &Compiler::get_case_list(const SPIRBlock &blo
 	}
 	else
 	{
-		auto search = ir.load_type_width.find(block.condition);
-		if (search == ir.load_type_width.end())
+		uint32_t cond_id = block.condition;
+		if (cond_id >= ir.load_type_width.size() ||
+		    ir.load_type_width[cond_id] == ParsedIR::load_type_width_unset)
 		{
 			SPIRV_CROSS_THROW("Use of undeclared variable on a switch statement.");
 		}
 
-		width = search->second;
+		width = ir.load_type_width[cond_id];
 	}
 
 	if (width > 32)
@@ -1967,10 +1968,12 @@ bool Compiler::traverse_all_reachable_opcodes(const SPIRBlock &block, OpcodeHand
 
 	if (handler.enable_result_types)
 	{
+		if (handler.result_types.size() < ir.ids.size())
+			handler.result_types.resize(ir.ids.size(), ~uint32_t(0));
 		for (auto &phi: block.phi_variables)
 		{
 			auto &v = get<SPIRVariable>(phi.function_variable);
-			handler.result_types[phi.function_variable] = v.basetype;
+			handler.set_result_type(phi.function_variable, v.basetype);
 		}
 	}
 
@@ -1990,7 +1993,7 @@ bool Compiler::traverse_all_reachable_opcodes(const SPIRBlock &block, OpcodeHand
 			// If it has one, keep track of the instruction's result type, mapped by ID
 			uint32_t result_type, result_id;
 			if (instruction_to_result_type(result_type, result_id, op, ops, i.length))
-				handler.result_types[result_id] = result_type;
+				handler.set_result_type(result_id, result_type);
 		}
 
 		if (op == OpFunctionCall)
@@ -2001,7 +2004,7 @@ bool Compiler::traverse_all_reachable_opcodes(const SPIRBlock &block, OpcodeHand
 				if (handler.enable_result_types)
 					for (auto &arg : func.arguments)
 						if (!arg.alias_global_variable)
-							handler.result_types[arg.id] = arg.type;
+							handler.set_result_type(arg.id, arg.type);
 
 				if (!handler.begin_function_scope(ops, i.length))
 					return false;
@@ -3515,8 +3518,10 @@ Compiler::AnalyzeVariableScopeAccessHandler::AnalyzeVariableScopeAccessHandler(C
 
 void Compiler::AnalyzeVariableScopeAccessHandler::add_rvalue_forward_child(uint32_t parent_id, uint32_t child_id)
 {
+	if (parent_id >= compiler.ir.ids.size())
+		return;
 	if (parent_id >= has_rvalue_forward_children.size())
-		has_rvalue_forward_children.resize(size_t(parent_id) + 1, 0);
+		has_rvalue_forward_children.resize(compiler.ir.ids.size(), 0);
 	has_rvalue_forward_children[parent_id] = 1;
 	auto &children = rvalue_forward_children[parent_id];
 	if (std::find(children.begin(), children.end(), child_id) == children.end())
@@ -3672,9 +3677,12 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 				result_type = result_id_to_type[args[2]];
 		}
 
-		if (result_id >= result_id_to_type.size())
-			result_id_to_type.resize(size_t(result_id) + 1, 0);
-		result_id_to_type[result_id] = result_type;
+		if (result_id < compiler.ir.ids.size())
+		{
+			if (result_id >= result_id_to_type.size())
+				result_id_to_type.resize(compiler.ir.ids.size(), 0);
+			result_id_to_type[result_id] = result_type;
+		}
 
 	}
 
@@ -3781,7 +3789,7 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 		// so any temp variable should be declared using the underlying type.
 		// If the type is a pointer, get its base type and overwrite the result type mapping.
 		auto &type = compiler.get<SPIRType>(result_type);
-		if (type.pointer)
+		if (type.pointer && result_id < result_id_to_type.size())
 			result_id_to_type[result_id] = type.parent_type;
 
 		if (length < 3)
@@ -3793,7 +3801,7 @@ bool Compiler::AnalyzeVariableScopeAccessHandler::handle(Op op, const uint32_t *
 
 		// Might be an access chain which we have to keep track of.
 		notify_variable_access(args[1], current_block->self);
-		if (access_chain_expressions.count(args[2]))
+		if (args[1] < compiler.ir.ids.size() && access_chain_expressions.count(args[2]))
 			access_chain_expressions.insert(args[1]);
 
 		// Might try to copy a Phi variable here.
@@ -5092,7 +5100,7 @@ void Compiler::CombinedImageSamplerUsageHandler::add_dependency(uint32_t dst, ui
 {
 	dependency_hierarchy[dst].insert(src);
 	// Propagate up any comparison state if we're loading from one such variable.
-	if (comparison_ids.count(src))
+	if (dst < compiler.ir.ids.size() && comparison_ids.count(src))
 		comparison_ids.insert(dst);
 }
 
@@ -5117,7 +5125,8 @@ bool Compiler::CombinedImageSamplerUsageHandler::begin_function_scope(const uint
 void Compiler::CombinedImageSamplerUsageHandler::add_hierarchy_to_comparison_ids(uint32_t id)
 {
 	// Traverse the variable dependency hierarchy and tag everything in its path with comparison ids.
-	comparison_ids.insert(id);
+	if (id < compiler.ir.ids.size())
+		comparison_ids.insert(id);
 
 	for (auto &dep_id : dependency_hierarchy[id])
 		add_hierarchy_to_comparison_ids(dep_id);
@@ -5182,7 +5191,8 @@ bool Compiler::CombinedImageSamplerUsageHandler::handle(Op opcode, const uint32_
 			add_hierarchy_to_comparison_ids(sampler);
 
 			// Mark the OpSampledImage itself as being comparison state.
-			comparison_ids.insert(result_id);
+			if (result_id < compiler.ir.ids.size())
+				comparison_ids.insert(result_id);
 		}
 		return true;
 	}
@@ -6278,11 +6288,19 @@ void Compiler::add_loop_level()
 	current_loop_level++;
 }
 
+void Compiler::OpcodeHandler::set_result_type(uint32_t id, uint32_t type_id)
+{
+	if (id >= compiler.ir.ids.size())
+		return;
+	if (result_types.size() < compiler.ir.ids.size())
+		result_types.resize(compiler.ir.ids.size(), ~uint32_t(0));
+	result_types[id] = type_id;
+}
+
 const SPIRType *Compiler::OpcodeHandler::get_expression_result_type(uint32_t id) const
 {
-	auto itr = result_types.find(id);
-	if (itr == result_types.end())
+	if (id >= result_types.size() || result_types[id] == ~uint32_t(0))
 		return nullptr;
 
-	return &compiler.get<SPIRType>(itr->second);
+	return &compiler.get<SPIRType>(result_types[id]);
 }

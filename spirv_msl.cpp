@@ -1992,7 +1992,7 @@ void CompilerMSL::localize_global_variables()
 void CompilerMSL::extract_global_variables_from_functions()
 {
 	// Uniforms
-	unordered_set<uint32_t> global_var_ids;
+	SmallIdSet global_var_ids;
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
 		// Some builtins resolve directly to a function call which does not need any declared variables.
 		// Skip these.
@@ -2033,7 +2033,7 @@ void CompilerMSL::extract_global_variables_from_functions()
 			global_var_ids.insert(var);
 
 	std::set<uint32_t> added_arg_ids;
-	unordered_set<uint32_t> processed_func_ids;
+	SmallIdSet processed_func_ids;
 	extract_global_variables_from_function(ir.default_entry_point, added_arg_ids, global_var_ids, processed_func_ids);
 }
 
@@ -2041,8 +2041,8 @@ void CompilerMSL::extract_global_variables_from_functions()
 // For any global variable accessed directly by the specified function, extract that variable,
 // add it as an argument to that function, and the arg to the added_arg_ids collection.
 void CompilerMSL::extract_global_variables_from_function(uint32_t func_id, std::set<uint32_t> &added_arg_ids,
-                                                         unordered_set<uint32_t> &global_var_ids,
-                                                         unordered_set<uint32_t> &processed_func_ids)
+                                                         SmallIdSet &global_var_ids,
+                                                         SmallIdSet &processed_func_ids)
 {
 	// Avoid processing a function more than once
 	if (processed_func_ids.find(func_id) != processed_func_ids.end())
@@ -5166,7 +5166,7 @@ void CompilerMSL::mark_scalar_layout_structs(const SPIRType &type)
 // to align MSL members with SPIR-V offsets. The struct members are iterated twice. Packing
 // occurs first, followed by padding, because packing a member reduces both its size and its
 // natural alignment, possibly requiring a padding member to be added ahead of it.
-void CompilerMSL::align_struct(SPIRType &ib_type, unordered_set<uint32_t> &aligned_structs)
+void CompilerMSL::align_struct(SPIRType &ib_type, SmallIdSet &aligned_structs)
 {
 	// We align structs recursively, so stop any redundant work.
 	ID &ib_type_id = ib_type.self;
@@ -8736,8 +8736,8 @@ void CompilerMSL::emit_specialization_constants_and_structs()
 	}
 
 	bool emitted = false;
-	unordered_set<uint32_t> declared_structs;
-	unordered_set<uint32_t> aligned_structs;
+	SmallIdSet declared_structs;
+	SmallIdSet aligned_structs;
 
 	// First, we need to deal with scalar block layout.
 	// It is possible that a struct may have to be placed at an alignment which does not match the innate alignment of the struct itself.
@@ -19734,7 +19734,8 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 		if (!self.msl_options.supports_msl_version(3, 1))
 		{
 			auto *var = self.maybe_get_backing_variable(args[2]);
-			image_pointers_emulated[args[1]] = var ? var->self : ID(0);
+			if (args[1] < self.ir.ids.size())
+				image_pointers_emulated[args[1]] = var ? var->self : ID(0);
 		}
 		break;
 	}
@@ -19765,11 +19766,10 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 	case OpAtomicXor:
 	{
 		uses_atomics = true;
-		auto it = image_pointers_emulated.find(args[2]);
-		if (it != image_pointers_emulated.end())
+		if (auto *emulated_var = image_pointers_emulated.find_ptr(args[2]))
 		{
 			uses_image_write = true;
-			self.atomic_image_vars_emulated.insert(it->second);
+			self.atomic_image_vars_emulated.insert(*emulated_var);
 		}
 		else
 			check_resource_write(args[2]);
@@ -19779,10 +19779,9 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 	case OpAtomicStore:
 	{
 		uses_atomics = true;
-		auto it = image_pointers_emulated.find(args[0]);
-		if (it != image_pointers_emulated.end())
+		if (auto *emulated_var = image_pointers_emulated.find_ptr(args[0]))
 		{
-			self.atomic_image_vars_emulated.insert(it->second);
+			self.atomic_image_vars_emulated.insert(*emulated_var);
 			uses_image_write = true;
 		}
 		else
@@ -19793,10 +19792,9 @@ bool CompilerMSL::OpCodePreprocessor::handle(Op opcode, const uint32_t *args, ui
 	case OpAtomicLoad:
 	{
 		uses_atomics = true;
-		auto it = image_pointers_emulated.find(args[2]);
-		if (it != image_pointers_emulated.end())
+		if (auto *emulated_var = image_pointers_emulated.find_ptr(args[2]))
 		{
-			self.atomic_image_vars_emulated.insert(it->second);
+			self.atomic_image_vars_emulated.insert(*emulated_var);
 		}
 		break;
 	}
@@ -20075,10 +20073,9 @@ CompilerMSL::SPVFuncImpl CompilerMSL::OpCodePreprocessor::get_spv_func_impl(Op o
 	case OpAtomicLoad:
 	case OpAtomicStore:
 	{
-		auto it = image_pointers_emulated.find(args[opcode == OpAtomicStore ? 0 : 2]);
-		if (it != image_pointers_emulated.end())
+		if (auto *emulated_var = image_pointers_emulated.find_ptr(args[opcode == OpAtomicStore ? 0 : 2]))
 		{
-			uint32_t tid = get<SPIRVariable>(it->second).basetype;
+			uint32_t tid = get<SPIRVariable>(*emulated_var).basetype;
 			if (tid && get<SPIRType>(tid).image.dim == Dim2D)
 				return SPVFuncImplImage2DAtomicCoords;
 		}
@@ -20090,7 +20087,8 @@ CompilerMSL::SPVFuncImpl CompilerMSL::OpCodePreprocessor::get_spv_func_impl(Op o
 	case OpImageWrite:
 	{
 		// Retrieve the image type, and if it's a Buffer, emit a texel coordinate function
-		uint32_t tid = result_types[args[opcode == OpImageWrite ? 0 : 2]];
+		uint32_t img_id = args[opcode == OpImageWrite ? 0 : 2];
+		uint32_t tid = (img_id < result_types.size() && result_types[img_id] != ~uint32_t(0)) ? result_types[img_id] : 0;
 		if (tid && get<SPIRType>(tid).image.dim == DimBuffer && !self.msl_options.texture_buffer_native)
 			return SPVFuncImplTexelBufferCoords;
 		break;

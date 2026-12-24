@@ -103,31 +103,34 @@ void Parser::parse()
 
 	ir.set_id_bounds(bound);
 
-	uint32_t offset = 5;
+#if SIZE_MAX > UINT32_MAX
+	if (len > (std::numeric_limits<uint32_t>::max)())
+		SPIRV_CROSS_THROW("SPIRV file too large.");
+#endif
 
-	SmallVector<Instruction> instructions;
+	size_t offset = 5;
+	while (offset < len)
+	{
+		uint32_t count = (s[offset] >> 16) & 0xffff;
+		if (count == 0)
+			SPIRV_CROSS_THROW("SPIR-V instructions cannot consume 0 words. Invalid SPIR-V file.");
+		if (count > len - offset)
+			SPIRV_CROSS_THROW("SPIR-V instruction goes out of bounds.");
+		offset += count;
+	}
+
+	offset = 5;
 	while (offset < len)
 	{
 		Instruction instr = {};
-		instr.op = spirv[offset] & 0xffff;
-		instr.count = (spirv[offset] >> 16) & 0xffff;
-
-		if (instr.count == 0)
-			SPIRV_CROSS_THROW("SPIR-V instructions cannot consume 0 words. Invalid SPIR-V file.");
-
-		instr.offset = offset + 1;
+		uint32_t word0 = s[offset];
+		instr.op = word0 & 0xffff;
+		instr.count = (word0 >> 16) & 0xffff;
+		instr.offset = uint32_t(offset) + 1u;
 		instr.length = instr.count - 1;
-
 		offset += instr.count;
-
-		if (offset > spirv.size())
-			SPIRV_CROSS_THROW("SPIR-V instruction goes out of bounds.");
-
-		instructions.push_back(instr);
+		parse(instr);
 	}
-
-	for (auto &i : instructions)
-		parse(i);
 
 	for (auto &fixup : forward_pointer_fixups)
 	{
@@ -346,8 +349,9 @@ void Parser::parse(const Instruction &instruction)
 			if (length >= 2)
 			{
 				const auto *type = maybe_get<SPIRType>(ops[0]);
-				if (type)
-					ir.load_type_width.insert({ ops[1], type->width });
+				if (type && ops[1] < ir.load_type_width.size() &&
+				    ir.load_type_width[ops[1]] == ParsedIR::load_type_width_unset)
+					ir.load_type_width[ops[1]] = static_cast<uint16_t>((std::min<uint32_t>)(type->width, 0xfffeu));
 			}
 		}
 
@@ -1570,8 +1574,9 @@ void Parser::parse(const Instruction &instruction)
 		if (length >= 2)
 		{
 			const auto *type = maybe_get<SPIRType>(ops[0]);
-			if (type)
-				ir.load_type_width.insert({ ops[1], type->width });
+			if (type && ops[1] < ir.load_type_width.size() &&
+			    ir.load_type_width[ops[1]] == ParsedIR::load_type_width_unset)
+				ir.load_type_width[ops[1]] = static_cast<uint16_t>((std::min<uint32_t>)(type->width, 0xfffeu));
 		}
 
 		if (!current_block)

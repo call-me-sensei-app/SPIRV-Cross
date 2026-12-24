@@ -835,7 +835,10 @@ public:
 			size_t nsz = size_t(id) + 1;
 			if (nsz == 0)
 				SPIRV_CROSS_THROW("SPIR-V ID overflow.");
-			if ((std::numeric_limits<size_t>::max)() - nsz >= 127)
+			size_t cap = stamps.size();
+			if (cap > 0 && cap <= (std::numeric_limits<size_t>::max)() / 2 && cap * 2 > nsz)
+				nsz = cap * 2;
+			else if ((std::numeric_limits<size_t>::max)() - nsz >= 127)
 				nsz += 127;
 			stamps.resize(nsz, 0);
 		}
@@ -884,6 +887,157 @@ private:
 	size_t elem_count = 0;
 };
 
+// Zero-allocation inline set for small SPIR-V ID sets (<= 8 entries),
+// transparently promoting to DenseIdSet when larger.
+class SmallIdSet
+{
+public:
+	enum
+	{
+		inline_cap = 8
+	};
+
+	struct Iterator
+	{
+		uint64_t val;
+		bool operator==(const Iterator &other) const SPIRV_CROSS_NOEXCEPT
+		{
+			return val == other.val;
+		}
+		bool operator!=(const Iterator &other) const SPIRV_CROSS_NOEXCEPT
+		{
+			return val != other.val;
+		}
+	};
+
+	SmallIdSet() = default;
+	SmallIdSet(const SmallIdSet &other)
+	    : inline_count(other.inline_count)
+	{
+		for (size_t i = 0; i < inline_count; i++)
+			inline_ids[i] = other.inline_ids[i];
+		if (other.dense)
+			dense.reset(new DenseIdSet(*other.dense));
+	}
+	SmallIdSet &operator=(const SmallIdSet &other)
+	{
+		if (this != &other)
+		{
+			std::unique_ptr<DenseIdSet> new_dense(other.dense ? new DenseIdSet(*other.dense) : nullptr);
+			inline_count = other.inline_count;
+			for (size_t i = 0; i < inline_count; i++)
+				inline_ids[i] = other.inline_ids[i];
+			dense = std::move(new_dense);
+		}
+		return *this;
+	}
+	SmallIdSet(SmallIdSet &&other) SPIRV_CROSS_NOEXCEPT
+	    : inline_count(other.inline_count)
+	    , dense(std::move(other.dense))
+	{
+		for (size_t i = 0; i < inline_count; i++)
+			inline_ids[i] = other.inline_ids[i];
+		other.inline_count = 0;
+	}
+	SmallIdSet &operator=(SmallIdSet &&other) SPIRV_CROSS_NOEXCEPT
+	{
+		if (this != &other)
+		{
+			inline_count = other.inline_count;
+			for (size_t i = 0; i < inline_count; i++)
+				inline_ids[i] = other.inline_ids[i];
+			dense = std::move(other.dense);
+			other.inline_count = 0;
+		}
+		return *this;
+	}
+
+	inline bool count(uint32_t id) const SPIRV_CROSS_NOEXCEPT
+	{
+		if (!dense)
+		{
+			for (size_t i = 0; i < inline_count; i++)
+				if (inline_ids[i] == id)
+					return true;
+			return false;
+		}
+		return dense->count(id);
+	}
+
+	inline Iterator find(uint32_t id) const SPIRV_CROSS_NOEXCEPT
+	{
+		return count(id) ? Iterator{ uint64_t(id) } : end();
+	}
+
+	inline Iterator end() const SPIRV_CROSS_NOEXCEPT
+	{
+		return Iterator{ ~uint64_t(0) };
+	}
+
+	inline std::pair<Iterator, bool> insert(uint32_t id)
+	{
+		if (!dense)
+		{
+			for (size_t i = 0; i < inline_count; i++)
+				if (inline_ids[i] == id)
+					return { Iterator{ uint64_t(id) }, false };
+			if (inline_count < inline_cap)
+			{
+				inline_ids[inline_count++] = id;
+				return { Iterator{ uint64_t(id) }, true };
+			}
+			std::unique_ptr<DenseIdSet> next(new DenseIdSet());
+			for (size_t i = 0; i < inline_count; i++)
+				next->insert(inline_ids[i]);
+			next->insert(id);
+			dense = std::move(next);
+			inline_count = 0;
+			return { Iterator{ uint64_t(id) }, true };
+		}
+		auto res = dense->insert(id);
+		return { Iterator{ res.first.val }, res.second };
+	}
+
+	inline size_t erase(uint32_t id) SPIRV_CROSS_NOEXCEPT
+	{
+		if (!dense)
+		{
+			for (size_t i = 0; i < inline_count; i++)
+			{
+				if (inline_ids[i] == id)
+				{
+					inline_ids[i] = inline_ids[--inline_count];
+					return 1;
+				}
+			}
+			return 0;
+		}
+		return dense->erase(id);
+	}
+
+	inline bool empty() const SPIRV_CROSS_NOEXCEPT
+	{
+		return dense ? dense->empty() : (inline_count == 0);
+	}
+
+	inline size_t size() const SPIRV_CROSS_NOEXCEPT
+	{
+		return dense ? dense->size() : inline_count;
+	}
+
+	inline void clear() SPIRV_CROSS_NOEXCEPT
+	{
+		inline_count = 0;
+		if (dense)
+			dense->clear();
+	}
+
+private:
+	uint32_t inline_ids[inline_cap] = {};
+	size_t inline_count = 0;
+	std::unique_ptr<DenseIdSet> dense;
+};
+
 // Fast O(1) lookup, O(1) clear() dense map for SPIR-V IDs -> value.
 template <typename T>
 class DenseIdMap
@@ -896,7 +1050,10 @@ public:
 			size_t nsz = size_t(id) + 1;
 			if (nsz == 0)
 				SPIRV_CROSS_THROW("SPIR-V ID overflow.");
-			if ((std::numeric_limits<size_t>::max)() - nsz >= 127)
+			size_t cap = stamps.size();
+			if (cap > 0 && cap <= (std::numeric_limits<size_t>::max)() / 2 && cap * 2 > nsz)
+				nsz = cap * 2;
+			else if ((std::numeric_limits<size_t>::max)() - nsz >= 127)
 				nsz += 127;
 			values.reserve(nsz);
 			stamps.reserve(nsz);
@@ -909,6 +1066,21 @@ public:
 			values[id] = T();
 		}
 		return values[id];
+	}
+
+	inline T *find_ptr(uint32_t id) SPIRV_CROSS_NOEXCEPT
+	{
+		return (id < stamps.size() && stamps[id] == gen) ? &values[id] : nullptr;
+	}
+
+	inline const T *find_ptr(uint32_t id) const SPIRV_CROSS_NOEXCEPT
+	{
+		return (id < stamps.size() && stamps[id] == gen) ? &values[id] : nullptr;
+	}
+
+	inline size_t count(uint32_t id) const SPIRV_CROSS_NOEXCEPT
+	{
+		return (id < stamps.size() && stamps[id] == gen) ? 1 : 0;
 	}
 
 	inline void clear() SPIRV_CROSS_NOEXCEPT
@@ -1006,7 +1178,10 @@ public:
 			size_t nsz = size_t(idx) + 1;
 			if (nsz == 0)
 				SPIRV_CROSS_THROW("SPIR-V ID overflow.");
-			if ((std::numeric_limits<size_t>::max)() - nsz >= 127)
+			size_t cap = indices.size();
+			if (cap > 0 && cap <= (std::numeric_limits<size_t>::max)() / 2 && cap * 2 > nsz)
+				nsz = cap * 2;
+			else if ((std::numeric_limits<size_t>::max)() - nsz >= 127)
 				nsz += 127;
 			indices.resize(nsz, 0);
 		}

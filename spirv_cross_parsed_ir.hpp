@@ -84,7 +84,15 @@ public:
 	// instruction itself. And in some case we need to cast the condition to
 	// wider types. We only need the width to do the branch fixup since the
 	// type check itself can be done at runtime
-	std::unordered_map<ID, uint32_t> load_type_width;
+	// Flat ID-indexed array storing literal bit widths (clamped to 0xfffe),
+	// with load_type_width_unset (0xffff) meaning unset. Populated only during
+	// parsing for parsed SPIR-V IDs (< initial ID bound) and intentionally not
+	// grown by increase_bound_by().
+	enum : uint16_t
+	{
+		load_type_width_unset = 0xffffu
+	};
+	std::vector<uint16_t> load_type_width;
 
 	// Declared capabilities and extensions in the SPIR-V module.
 	// Not really used except for reflection at the moment.
